@@ -1180,13 +1180,20 @@ function lcgSolve(S, conflictBudget) {
       lbdQueue.length = 0; lbdQueueSum = 0; sinceRestart = 0;
       S.streak = null;
       S.restarts++;
-      S.randMode = S.restarts % 3;
+      S.randMode = S.restarts % 4;
       if (S.randMode > 0) {
         for (let v = 1; v <= S.nv; v++) S.activity[v] *= 0.85 + S.rng() * 0.3;
         S.heap.length = 0;
         S.heapPos.fill(-1);
         for (let v = 1; v <= S.nv; v++) if (S.val[v] === 0) heapInsert(S, v);
-        for (let v = 1; v <= S.nv; v++) if (S.rng() < 0.1) S.phase[v] = -S.phase[v];
+        const flipP = S.randMode === 3 ? 0.5 : 0.1;
+        for (let v = 1; v <= S.nv; v++) if (S.rng() < flipP) S.phase[v] = -S.phase[v];
+        if (S.randMode === 3 && S.initActivity) {
+          for (let v = 1; v <= S.nv; v++) S.activity[v] = S.initActivity[v] * (0.7 + S.rng() * 0.6);
+          S.heap.length = 0;
+          S.heapPos.fill(-1);
+          for (let v = 1; v <= S.nv; v++) if (S.val[v] === 0) heapInsert(S, v);
+        }
       }
     }
     if (S.conflicts % 2000 === 0) lcgReduceDB(S);
@@ -1258,13 +1265,13 @@ function lcgSolve(S, conflictBudget) {
   }
 }
 
-function solvePuzzleLCG(p, conflictBudget) {
+function createSolver(p) {
   const S0 = makeSolver(p);
   for (let r = 0; r < p.h; r++) enqueue(S0, r);
   for (let c = 0; c < p.w; c++) enqueue(S0, p.h + c);
-  if (!propagate(S0)) return { S: S0, conflicts: 0 };
+  if (!propagate(S0)) return { p, S0, done: true, solved: false };
   if (S0.unk < S0.best.unk) { S0.best.unk = S0.unk; S0.best.grid.set(S0.g); }
-  if (S0.unk === 0) return { S: S0, conflicts: 0 };
+  if (S0.unk === 0) return { p, S0, done: true, solved: true };
   const S = makeLCG(p);
   const empty = new Int8Array(p.w * p.h);
   const rowMarg = [], colMarg = [];
@@ -1280,58 +1287,49 @@ function solvePuzzleLCG(p, conflictBudget) {
   }
   vars.sort((a, b) => S.activity[b] - S.activity[a]);
   S.probeVars = vars;
+  S.initActivity = S.activity.slice();
   S.lookahead = true;
   for (let id = 0; id < p.h + p.w; id++) { S.inDirty[id] = 1; S.dirty.push(id); }
-  if (lcgPropagate(S)) return { S: S0, conflicts: 0 };
-  if (!lcgProbe(S, vars, Math.min(300000, conflictBudget * 64))) return { S: S0, conflicts: 0 };
-  for (const v of vars) if (S.val[v] === 0) heapInsert(S, v);
-  const res = lcgSolve(S, conflictBudget);
+  return { p, S0, S, vars, done: false, solved: false, probed: false };
+}
+
+function solverUnits(state) {
+  return state.S ? state.S.conflicts + (state.S.lineSolves >> 7) : 0;
+}
+
+// Run a solver until its cumulative unit target; returns true if solved.
+function runSolver(state, unitTarget) {
+  if (state.done) return state.solved;
+  const { S, S0, p, vars } = state;
+  if (!state.probed) {
+    state.probed = true;
+    if (lcgPropagate(S)) { state.done = true; return false; }
+    if (!lcgProbe(S, vars, Math.min(300000, unitTarget * 64))) { state.done = true; return false; }
+    for (const v of vars) if (S.val[v] === 0) heapInsert(S, v);
+  }
+  const res = lcgSolve(S, unitTarget);
   if (res === true) {
     for (let i = 0; i < p.w * p.h; i++) S0.g[i] = S.val[i + 1] === 1 ? F : E;
     S0.unk = 0;
     S0.best.unk = 0;
     S0.best.grid.set(S0.g);
-    return { S: S0, conflicts: S.conflicts + (S.lineSolves >> 7) };
+    state.done = true;
+    state.solved = true;
+    return true;
   }
-  const bg = S.bestCells > p.w * p.h - S0.best.unk ? S.bestGrid : S0.best.grid;
-  loadGrid(S0, bg);
-  if (propagate(S0)) greedy(S0, work + p.w * p.h * 300);
-  return { S: S0, conflicts: S.conflicts + (S.lineSolves >> 7) };
+  if (res === false) { state.done = true; return false; }
+  return false;
 }
 
-function greedy(S, budgetEnd) {
-  while (work < budgetEnd) {
-    if (!probe(S, Math.min(budgetEnd, work + S.w * S.h * 150))) return false;
-    if (S.unk === 0) return true;
-    const L = pickLine(S);
-    if (L.id < 0) return S.unk === 0;
-    const marg = getMarginals(S, L.isRow, L.id);
-    const line = L.isRow ? S.p.rows[L.id] : S.p.cols[L.id];
-    const base = L.isRow ? L.id * S.w : L.id, stride = L.isRow ? 1 : S.w;
-    let bi = -1, bd = -1;
-    for (let i = 0; i < line.n; i++) {
-      if (S.g[base + i * stride] !== U) continue;
-      const d = Math.abs(marg[i] - 0.5);
-      if (d > bd) { bd = d; bi = i; }
-    }
-    if (bi < 0) return S.unk === 0;
-    setCell(S, base + bi * stride, marg[bi] >= 0.5 ? F : E, -1);
-    if (!propagate(S)) return false;
-    if (S.unk < S.best.unk) { S.best.unk = S.unk; S.best.grid.set(S.g); }
+function finalizeSolver(state) {
+  const { S0, S, p } = state;
+  if (state.solved) return S0.g;
+  if (S) {
+    const bg = S.bestCells > p.w * p.h - S0.best.unk ? S.bestGrid : S0.best.grid;
+    loadGrid(S0, bg);
+    if (propagate(S0)) greedy(S0, work + p.w * p.h * 300);
   }
-  return S.unk === 0;
-}
-
-function loadGrid(S, grid) {
-  S.g.set(grid);
-  S.trail.length = 0;
-  S.q.length = 0; S.inQ.fill(0);
-  S.unk = 0;
-  S.rowUnk.fill(0); S.colUnk.fill(0);
-  for (let r = 0; r < S.h; r++) for (let c = 0; c < S.w; c++)
-    if (S.g[r * S.w + c] === U) { S.unk++; S.rowUnk[r]++; S.colUnk[c]++; }
-  for (let r = 0; r < S.h; r++) { S.rowVer[r]++; enqueue(S, r); }
-  for (let c = 0; c < S.w; c++) { S.colVer[c]++; enqueue(S, S.h + c); }
+  return S0.unk === 0 && gridOk(p, S0.g) ? S0.g : S0.best.grid;
 }
 
 function gridOk(p, g) {
@@ -1358,19 +1356,33 @@ function writeOut(id, p, g) {
   writeFileSync(join(OUT, id, 'solution.txt'), rows.join('\n') + '\n');
 }
 
-const TOTAL_CONFLICTS = 1000000; // calibrated to stay well under the 60 s wall
+const TOTAL_UNITS = 30000; // work units (conflicts + lineSolves/128), calibrated under the 60 s wall
 const ids = readdirSync(IN).sort().filter((id) => existsSync(join(IN, id, 'puzzle.txt')));
 const puzs = ids.map((id) => ({ id, p: parsePuzzle(readFileSync(join(IN, id, 'puzzle.txt'), 'utf8')) }));
 for (const { id, p } of puzs) writeOut(id, p, new Int8Array(p.w * p.h)); // well-formed fallback first
-const order = [...puzs].sort((a, b) => a.p.w * a.p.h - b.p.w * b.p.h);
-let areaLeft = order.reduce((a, x) => a + x.p.w * x.p.h, 0);
-let conflictsLeft = TOTAL_CONFLICTS;
-for (const { id, p } of order) {
-  const area = p.w * p.h;
-  const share = Math.max(200, Math.floor(conflictsLeft * area / areaLeft));
-  areaLeft -= area;
-  const { S, conflicts } = solvePuzzleLCG(p, share);
-  conflictsLeft -= conflicts;
-  const g = S.unk === 0 && gridOk(p, S.g) ? S.g : S.best.grid;
-  writeOut(id, p, g);
+const states = puzs.map(({ id, p }) => ({ id, p, state: createSolver(p) }));
+const areaTotal = states.reduce((a, x) => a + x.p.w * x.p.h, 0);
+let unitsLeft = TOTAL_UNITS;
+// phase 1: area-proportional shares of 30% of the budget
+for (const x of states) {
+  const share = Math.max(300, Math.floor(TOTAL_UNITS * 0.3 * (x.p.w * x.p.h) / areaTotal));
+  runSolver(x.state, share);
+  unitsLeft -= solverUnits(x.state);
 }
+// phases 2+: distribute remaining units by promise (bestCells fraction)
+for (let phase = 0; phase < 3 && unitsLeft > 0; phase++) {
+  const open = states.filter((x) => !x.state.done);
+  if (!open.length) break;
+  const weights = open.map((x) => {
+    const frac = x.state.S ? x.state.S.bestCells / (x.p.w * x.p.h) : 0;
+    return frac * frac + 0.05;
+  });
+  const wsum = weights.reduce((a, b) => a + b, 0);
+  const phaseUnits = phase === 2 ? unitsLeft : Math.floor(unitsLeft * 0.6);
+  open.forEach((x, i) => {
+    const add = Math.max(200, Math.floor(phaseUnits * weights[i] / wsum));
+    runSolver(x.state, solverUnits(x.state) + add);
+  });
+  unitsLeft = TOTAL_UNITS - states.reduce((a, x) => a + solverUnits(x.state), 0);
+}
+for (const x of states) writeOut(x.id, x.p, finalizeSolver(x.state));
