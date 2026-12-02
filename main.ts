@@ -175,8 +175,10 @@ function countUnknown(g) {
 }
 
 // Best-first enumeration of a line's placements by total weight (log marginal
-// agreement), pruned by the backward-reachability masks from solveLine.
-function* placements(L, cells, logF, logE, cap) {
+// agreement), pruned by backward-reachability masks (snapshotted by the caller,
+// since recursive search overwrites the line's own masks). state.capped is set
+// when enumeration stops early, so exhaustion is not mistaken for proof.
+function* placements(L, cells, bwdMasks, logF, logE, cap, state) {
   const n = L.n;
   const W = [0], I = [0], S = [0], P = [-1], V = [0];
   const heap = [0];
@@ -210,11 +212,12 @@ function* placements(L, cells, logF, logE, cap) {
       yield pl; yielded++;
       continue;
     }
-    const c = cells[i], bwdNext = L.bwd[i + 1];
+    const c = cells[i], bwdNext = bwdMasks[i + 1];
     if (c !== E) { const t = L.nextF[s]; if (t >= 0 && ((bwdNext >> BigInt(t)) & 1n)) { W.push(W[nd] + logF[i]); I.push(i + 1); S.push(t); P.push(nd); V.push(F); push(W.length - 1); } }
     if (c !== F) { const t = L.nextE[s]; if (t >= 0 && ((bwdNext >> BigInt(t)) & 1n)) { W.push(W[nd] + logE[i]); I.push(i + 1); S.push(t); P.push(nd); V.push(E); push(W.length - 1); } }
-    if (W.length > 300000) return;
+    if (W.length > 300000) { state.capped = true; return; }
   }
+  if (heap.length) state.capped = true;
 }
 
 // Search: propagate, branch on the line with fewest placements, trying its
@@ -247,6 +250,7 @@ function search(p, g, ctx) {
   const n = L.n, cells = new Int8Array(n);
   for (let i = 0; i < n; i++) cells[i] = bestIsRow ? g[bestId * p.w + i] : g[i * p.w + bestId];
   solveLine(L, cells, lo); // refresh backward masks for placement pruning
+  const bwdMasks = L.bwd.slice();
   const logF = new Float64Array(n), logE = new Float64Array(n), marg = new Float64Array(256);
   for (let i = 0; i < n; i++) {
     const PL = bestIsRow ? p.cols[i] : p.rows[i];
@@ -258,12 +262,14 @@ function search(p, g, ctx) {
     logF[i] = Math.log(pr) + ctx.noise * (ctx.rand() - 0.5);
     logE[i] = Math.log(1 - pr) + ctx.noise * (ctx.rand() - 0.5);
   }
-  for (const pl of placements(L, cells, logF, logE, 500)) {
+  const pstate = { capped: false };
+  for (const pl of placements(L, cells, bwdMasks, logF, logE, 500, pstate)) {
     const g2 = g.slice();
     for (let i = 0; i < n; i++) { if (bestIsRow) g2[bestId * p.w + i] = pl[i]; else g2[i * p.w + bestId] = pl[i]; }
     const res = search(p, g2, ctx);
     if (res) return res;
   }
+  if (pstate.capped) ctx.capped = true;
   return null;
 }
 
@@ -271,11 +277,13 @@ function solvePuzzle(p, budgetEnd, best) {
   let nodeLimit = 150, noise = 0;
   for (let restart = 0; restart < 60 && work < budgetEnd; restart++) {
     const ctx = {
-      budgetEnd, nodeLimit, nodes: 0, noise, best,
+      budgetEnd, nodeLimit, nodes: 0, noise, best, capped: false,
       rand: mulberry32((0x9e3779b9 ^ (p.w * 1315423911 + p.h * 2654435761) ^ Math.imul(restart + 1, 2246822519)) | 0),
     };
     try {
-      return search(p, new Int8Array(p.w * p.h), ctx);
+      const res = search(p, new Int8Array(p.w * p.h), ctx);
+      if (res) return res;
+      if (!ctx.capped) break; // tree exhausted with no cap hit: no solution exists
     } catch (e) {
       if (e !== RESTART) throw e;
     }
