@@ -328,8 +328,8 @@ function litVal(S, lit) {
 }
 
 function makeCDCL(numVars) {
-  const watches = [];
-  for (let i = 0; i < 2 * (numVars + 1); i++) watches.push([]);
+  const watches = [], binWatches = [];
+  for (let i = 0; i < 2 * (numVars + 1); i++) { watches.push([]); binWatches.push([]); }
   return {
     n: numVars,
     val: new Int8Array(numVars + 1),
@@ -339,7 +339,7 @@ function makeCDCL(numVars) {
     activity: new Float64Array(numVars + 1),
     seen: new Uint8Array(numVars + 1),
     trail: [], trailLim: [], qhead: 0,
-    clauses: [], watches,
+    clauses: [], watches, binWatches,
     conflicts: 0, propagations: 0, varInc: 1,
     heap: [], heapPos: new Int32Array(numVars + 1).fill(-1),
     ok: true,
@@ -397,6 +397,9 @@ function addClause(S, lits, learnt, lbd) {
   S.clauses.push({ lits: Int32Array.from(lits), learnt: !!learnt, lbd: lbd || 0, deleted: false });
   if (lits.length === 1) {
     if (!satEnqueue(S, lits[0], ci)) S.ok = false;
+  } else if (lits.length === 2) {
+    S.binWatches[lits[0]].push(lits[1], ci);
+    S.binWatches[lits[1]].push(lits[0], ci);
   } else {
     S.watches[lits[0]].push(ci);
     S.watches[lits[1]].push(ci);
@@ -419,6 +422,14 @@ function satPropagate(S) {
     const lit = S.trail[S.qhead++];
     S.propagations++;
     const falseLit = lit ^ 1;
+    const bw = S.binWatches[falseLit];
+    for (let i = 0; i < bw.length; i += 2) {
+      const other = bw[i], ci = bw[i + 1];
+      if (S.clauses[ci].deleted) continue;
+      const v = litVal(S, other);
+      if (v === -1) return ci;
+      if (v === 0 && !satEnqueue(S, other, ci)) return ci;
+    }
     const ws = S.watches[falseLit];
     let i = 0, j = 0;
     while (i < ws.length) {
@@ -521,13 +532,17 @@ function reduceDB(S) {
 }
 
 // CDCL search. Returns true (SAT), false (UNSAT), null (conflict budget out).
+// Glucose-style LBD restarts; branching heap holds cell vars only.
 function cdclSolve(S, conflictBudget) {
   if (!S.ok) return false;
-  let conflictsAtRestart = 0, restartIdx = 0;
+  let lbdSum = 0, lbdCount = 0, sinceRestart = 0;
+  const lbdQueue = [];
+  let lbdQueueSum = 0;
   for (;;) {
     const confl = satPropagate(S);
     if (confl >= 0) {
       S.conflicts++;
+      sinceRestart++;
       work += 40;
       if (S.trailLim.length === 0) return false;
       const { learnt, bt, lbd } = analyze(S, confl);
@@ -536,12 +551,14 @@ function cdclSolve(S, conflictBudget) {
       satEnqueue(S, learnt[0], ci);
       S.varInc *= 1 / 0.95;
       if (S.conflicts >= conflictBudget) return null;
-      if (S.conflicts - conflictsAtRestart >= luby(restartIdx + 1) * 100) {
+      lbdSum += lbd; lbdCount++;
+      lbdQueue.push(lbd); lbdQueueSum += lbd;
+      if (lbdQueue.length > 50) lbdQueueSum -= lbdQueue.shift();
+      if ((lbdQueue.length === 50 && lbdQueueSum / 50 > (lbdSum / lbdCount) * 1.3) || sinceRestart >= 20000) {
         cancelUntil(S, 0);
-        conflictsAtRestart = S.conflicts;
-        restartIdx++;
+        lbdQueue.length = 0; lbdQueueSum = 0; sinceRestart = 0;
       }
-      if (S.conflicts % 2000 === 0) reduceDB(S);
+      if (S.conflicts % 1000 === 0) reduceDB(S);
     } else {
       let v = -1;
       while (S.heap.length) {
@@ -597,14 +614,20 @@ function buildEncoding(p) {
       clauses.push(states.map((s) => lit(svar[i].get(s), false)));
       if (states.length > 1) {
         const a = states.map((s) => svar[i].get(s));
-        const aux = [];
-        for (let k = 0; k < states.length - 1; k++) aux.push(++nv);
-        clauses.push([lit(a[0], true), lit(aux[0], false)]);
-        clauses.push([lit(a[states.length - 1], true), lit(aux[aux.length - 1], true)]);
-        for (let k = 1; k < states.length - 1; k++) {
-          clauses.push([lit(a[k], true), lit(aux[k], false)]);
-          clauses.push([lit(aux[k - 1], true), lit(aux[k], false)]);
-          clauses.push([lit(a[k], true), lit(aux[k - 1], true)]);
+        if (states.length <= 16) {
+          for (let x = 0; x < a.length; x++)
+            for (let y = x + 1; y < a.length; y++)
+              clauses.push([lit(a[x], true), lit(a[y], true)]);
+        } else {
+          const aux = [];
+          for (let k = 0; k < states.length - 1; k++) aux.push(++nv);
+          clauses.push([lit(a[0], true), lit(aux[0], false)]);
+          clauses.push([lit(a[states.length - 1], true), lit(aux[aux.length - 1], true)]);
+          for (let k = 1; k < states.length - 1; k++) {
+            clauses.push([lit(a[k], true), lit(aux[k], false)]);
+            clauses.push([lit(aux[k - 1], true), lit(aux[k], false)]);
+            clauses.push([lit(a[k], true), lit(aux[k - 1], true)]);
+          }
         }
       }
       if (i === n) break;
@@ -686,10 +709,11 @@ function solvePuzzle(p, conflictBudget) {
   for (let c = 0; c < p.w; c++) { const t = countLine(p.cols[c], empty, c, p.w); marginals(p.cols[c], empty, c, p.w, t); colMarg.push(p.cols[c].marg.slice()); }
   for (let r = 0; r < p.h; r++) for (let c = 0; c < p.w; c++) {
     const v = enc.cellVar[r * p.w + c];
-    sat.phase[v] = (rowMarg[r][c] + colMarg[c][r]) / 2 >= 0.5 ? 1 : -1;
-    sat.activity[v] = 2;
+    const pr = (rowMarg[r][c] + colMarg[c][r]) / 2;
+    sat.phase[v] = pr >= 0.5 ? 1 : -1;
+    sat.activity[v] = 1 + 2 * (1 - Math.abs(2 * pr - 1));
+    heapInsert(sat, v);
   }
-  for (let v = 1; v <= enc.nv; v++) heapInsert(sat, v);
   const res = cdclSolve(sat, conflictBudget);
   if (res === true) {
     for (let i = 0; i < p.w * p.h; i++) S.g[i] = sat.val[enc.cellVar[i]] === 1 ? F : E;
