@@ -863,7 +863,7 @@ function lcgReduceDB(S) {
     if (!S.cDeleted[ci] && S.cLen[ci] > 2 && S.cLbd[ci] > 2 && !locked.has(ci)) learnt.push(ci);
   }
   learnt.sort((a, b) => S.cLbd[b] - S.cLbd[a]);
-  const del = learnt.length >> 1;
+  const del = (learnt.length * 0.6) | 0;
   for (let i = 0; i < del; i++) S.cDeleted[learnt[i]] = 1;
 }
 
@@ -1235,7 +1235,7 @@ function lcgSolve(S, conflictBudget) {
         }
       }
     }
-    if (S.conflicts % 2000 === 0) lcgReduceDB(S);
+    if (S.conflicts % 1000 === 0) lcgReduceDB(S);
     if (S.conflicts % 5000 === 0) console.error('conf', S.conflicts, 'bestCells', S.bestCells, 'lineSolves', S.lineSolves, 'avgLbd', (lbdSum / Math.max(1, lbdCount)).toFixed(1), 'tProp', S.tProp.toFixed(0), 'tAnalyze', S.tAnalyze.toFixed(0), 'tPick', S.tPick.toFixed(0), 'cache', S.cacheHit + '/' + S.cacheMiss, 'core', S.coreHit + '/' + S.coreMiss);
     return 'ok';
   };
