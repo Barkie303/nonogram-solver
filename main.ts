@@ -333,6 +333,7 @@ function makeCDCL(numVars) {
     activity: new Float64Array(numVars + 1),
     seen: new Uint8Array(numVars + 1),
     isBranch: new Uint8Array(numVars + 1),
+    targetPhase: new Int8Array(numVars + 1),
     lvlStamp: new Int32Array(numVars + 1), lvlGen: 0,
     trail: [], trailLim: [], qhead: 0,
     pool: new Int32Array(1 << 20), poolLen: 0,
@@ -340,7 +341,7 @@ function makeCDCL(numVars) {
     watches, binWatches,
     conflicts: 0, propagations: 0, varInc: 1,
     heap: [], heapPos: new Int32Array(numVars + 1).fill(-1),
-    ok: true,
+    ok: true, branchVars: [],
   };
 }
 
@@ -581,11 +582,42 @@ function reduceDB(S) {
   }
 }
 
+// Failed-literal probing at the root: tentatively assign each branch var,
+// propagate; a conflict proves the opposite value, enqueued as a level-0
+// unit. Bounded by a propagation budget. Returns false if UNSAT at root.
+function probeRoot(S, branchVars, propBudget) {
+  let progress = true;
+  const startProps = S.propagations;
+  while (progress && S.propagations - startProps < propBudget) {
+    progress = false;
+    for (const v of branchVars) {
+      if (S.val[v] !== 0) continue;
+      if (S.propagations - startProps >= propBudget) break;
+      for (let t = 0; t < 2; t++) {
+        const phase = t === 0 ? S.phase[v] : -S.phase[v];
+        S.trailLim.push(S.trail.length);
+        satEnqueue(S, (v << 1) | (phase === 1 ? 0 : 1), -1);
+        const confl = satPropagate(S);
+        const impact = S.trail.length - S.trailLim[0];
+        cancelUntil(S, 0);
+        if (confl >= 0) {
+          satEnqueue(S, (v << 1) | (phase === 1 ? 1 : 0), -1);
+          if (satPropagate(S) >= 0) return false;
+          progress = true;
+          break;
+        }
+        S.activity[v] += impact * 0.001;
+      }
+    }
+  }
+  return true;
+}
+
 // CDCL search. Returns true (SAT), false (UNSAT), null (conflict budget out).
 // Glucose-style LBD restarts; branching heap holds cell vars only.
 function cdclSolve(S, conflictBudget) {
   if (!S.ok) return false;
-  let lbdSum = 0, lbdCount = 0, sinceRestart = 0;
+  let lbdSum = 0, lbdCount = 0, sinceRestart = 0, bestTrail = 0;
   const lbdQueue = [];
   let lbdQueueSum = 0;
   for (;;) {
@@ -606,10 +638,15 @@ function cdclSolve(S, conflictBudget) {
       if (lbdQueue.length > 50) lbdQueueSum -= lbdQueue.shift();
       if ((lbdQueue.length === 50 && lbdQueueSum / 50 > (lbdSum / lbdCount) * 1.3) || sinceRestart >= 20000) {
         cancelUntil(S, 0);
+        for (const v of S.branchVars) if (S.targetPhase[v] !== 0) S.phase[v] = S.targetPhase[v];
         lbdQueue.length = 0; lbdQueueSum = 0; sinceRestart = 0;
       }
       if (S.conflicts % 1500 === 0) reduceDB(S);
     } else {
+      if (S.trail.length > bestTrail) {
+        bestTrail = S.trail.length;
+        for (const v of S.branchVars) if (S.val[v] !== 0) S.targetPhase[v] = S.val[v];
+      }
       let v = -1;
       while (S.heap.length) {
         const cand = heapPopMax(S);
@@ -760,8 +797,11 @@ function solvePuzzle(p, conflictBudget) {
     sat.phase[v] = pr >= 0.5 ? 1 : -1;
     sat.activity[v] = 1 + 2 * (1 - Math.abs(2 * pr - 1));
     sat.isBranch[v] = 1;
-    heapInsert(sat, v);
+    sat.branchVars.push(v);
   }
+  sat.branchVars.sort((a, b) => sat.activity[b] - sat.activity[a]);
+  if (!probeRoot(sat, sat.branchVars, 3000000)) return { S, conflicts: 0 };
+  for (const v of sat.branchVars) if (sat.val[v] === 0) heapInsert(sat, v);
   const res = cdclSolve(sat, conflictBudget);
   if (res === true) {
     for (let i = 0; i < p.w * p.h; i++) S.g[i] = sat.val[enc.cellVar[i]] === 1 ? F : E;
