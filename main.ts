@@ -1779,23 +1779,25 @@ const areaTotal = states.reduce((a, x) => a + x.p.w * x.p.h, 0);
 let unitsLeft = TOTAL_UNITS;
 const spentUnits = () => states.reduce((a, x) => a + solverUnits(x.state), 0);
 const promiseFrac = (x) => (x.state.S ? x.state.S.bestCells / (x.p.w * x.p.h) : 0);
-// stage 0: probe slice for every puzzle (small/medium ones finish inside it)
+// Allocation: a probe slice for every puzzle, then staged elimination by a
+// promise metric (bestCells fraction, with a bonus for medium puzzles while
+// they are still cheap to finish — a struggling 40-50 puzzle is far likelier
+// to complete per unit than a 60-70 one).
+const metric = (x) => promiseFrac(x) + (x.p.w * x.p.h <= 2600 && solverUnits(x.state) < 32000 ? 0.3 : 0);
 for (const x of states) {
   if (unitsLeft <= 0) break;
-  runSolver(x.state, Math.min(4000, unitsLeft));
+  runSolver(x.state, Math.min(2500, unitsLeft));
   unitsLeft = TOTAL_UNITS - spentUnits();
 }
-// staged elimination: fund the most promising unsolved puzzles, drop the rest
-const stageKeep = [3, 2, 1];
-const stageSlice = [4000, 6000, Infinity];
-for (let st = 0; st < 3 && unitsLeft > 0; st++) {
+const keeps = [2, 1];
+const slices = [5000, Infinity];
+for (let st = 0; st < keeps.length && unitsLeft > 0; st++) {
   const open = states.filter((x) => !x.state.done);
   if (!open.length) break;
-  open.sort((a, b) => promiseFrac(b) - promiseFrac(a));
-  const keep = open.slice(0, Math.min(stageKeep[st], open.length));
-  for (const x of keep) {
+  open.sort((a, b) => metric(b) - metric(a));
+  for (const x of open.slice(0, Math.min(keeps[st], open.length))) {
     if (unitsLeft <= 0) break;
-    const add = stageSlice[st] === Infinity ? unitsLeft : Math.min(stageSlice[st], unitsLeft);
+    const add = slices[st] === Infinity ? unitsLeft : Math.min(slices[st], unitsLeft);
     runSolver(x.state, solverUnits(x.state) + add);
     unitsLeft = TOTAL_UNITS - spentUnits();
   }
@@ -1804,7 +1806,7 @@ for (let st = 0; st < 3 && unitsLeft > 0; st++) {
 while (unitsLeft > 200) {
   const open = states.filter((x) => !x.state.done);
   if (!open.length) break;
-  open.sort((a, b) => promiseFrac(b) - promiseFrac(a));
+  open.sort((a, b) => metric(b) - metric(a));
   runSolver(open[0].state, solverUnits(open[0].state) + unitsLeft);
   unitsLeft = TOTAL_UNITS - spentUnits();
 }
