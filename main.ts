@@ -1332,6 +1332,41 @@ function finalizeSolver(state) {
   return S0.unk === 0 && gridOk(p, S0.g) ? S0.g : S0.best.grid;
 }
 
+function greedy(S, budgetEnd) {
+  while (work < budgetEnd) {
+    if (!probe(S, Math.min(budgetEnd, work + S.w * S.h * 150))) return false;
+    if (S.unk === 0) return true;
+    const L = pickLine(S);
+    if (L.id < 0) return S.unk === 0;
+    const marg = getMarginals(S, L.isRow, L.id);
+    const line = L.isRow ? S.p.rows[L.id] : S.p.cols[L.id];
+    const base = L.isRow ? L.id * S.w : L.id, stride = L.isRow ? 1 : S.w;
+    let bi = -1, bd = -1;
+    for (let i = 0; i < line.n; i++) {
+      if (S.g[base + i * stride] !== U) continue;
+      const d = Math.abs(marg[i] - 0.5);
+      if (d > bd) { bd = d; bi = i; }
+    }
+    if (bi < 0) return S.unk === 0;
+    setCell(S, base + bi * stride, marg[bi] >= 0.5 ? F : E, -1);
+    if (!propagate(S)) return false;
+    if (S.unk < S.best.unk) { S.best.unk = S.unk; S.best.grid.set(S.g); }
+  }
+  return S.unk === 0;
+}
+
+function loadGrid(S, grid) {
+  S.g.set(grid);
+  S.trail.length = 0;
+  S.q.length = 0; S.inQ.fill(0);
+  S.unk = 0;
+  S.rowUnk.fill(0); S.colUnk.fill(0);
+  for (let r = 0; r < S.h; r++) for (let c = 0; c < S.w; c++)
+    if (S.g[r * S.w + c] === U) { S.unk++; S.rowUnk[r]++; S.colUnk[c]++; }
+  for (let r = 0; r < S.h; r++) { S.rowVer[r]++; enqueue(S, r); }
+  for (let c = 0; c < S.w; c++) { S.colVer[c]++; enqueue(S, S.h + c); }
+}
+
 function gridOk(p, g) {
   const runs = (get, n) => {
     const out = []; let run = 0;
