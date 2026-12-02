@@ -618,6 +618,7 @@ function greedyCore(L, cand) {
   }
 }
 
+
 // Materialize the GAC reason for var v: [lit(v), ...negations of an
 // irreducible set of assigned line cells that force v].
 function genReason(S, v) {
@@ -1391,7 +1392,7 @@ function writeOut(id, p, g) {
   writeFileSync(join(OUT, id, 'solution.txt'), rows.join('\n') + '\n');
 }
 
-const TOTAL_UNITS = 30000; // work units (conflicts + lineSolves/128), calibrated under the 60 s wall
+const TOTAL_UNITS = 1000000; // work units (conflicts + lineSolves/128), calibrated under the 60 s wall
 const ids = readdirSync(IN).sort().filter((id) => existsSync(join(IN, id, 'puzzle.txt')));
 const puzs = ids.map((id) => ({ id, p: parsePuzzle(readFileSync(join(IN, id, 'puzzle.txt'), 'utf8')) }));
 for (const { id, p } of puzs) writeOut(id, p, new Int8Array(p.w * p.h)); // well-formed fallback first
