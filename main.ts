@@ -477,8 +477,9 @@ function analyze(S, confl) {
   const lvlSeen = new Set();
   do {
     const cl = S.clauses[confl];
-    for (let j = p === -1 ? 0 : 1; j < cl.lits.length; j++) {
+    for (let j = 0; j < cl.lits.length; j++) {
       const lit = cl.lits[j], v = lit >> 1;
+      if (p !== -1 && v === (p >> 1)) continue; // the literal this clause implied
       if (!S.seen[v] && S.level[v] > 0) {
         bumpVar(S, v);
         S.seen[v] = 1;
