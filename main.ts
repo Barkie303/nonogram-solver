@@ -317,16 +317,10 @@ function probe(S, budgetEnd) {
 }
 
 // ---- CDCL SAT solver -------------------------------------------------------
-// Watched literals, 1-UIP clause learning, VSIDS with phase saving, Luby
-// restarts, LBD-based clause reduction. Deterministic: budgets count
-// conflicts, tie-breaks by variable id, no randomness, no wall clock.
+// Watched literals with blockers over a flat clause pool, 1-UIP learning with
+// clause minimization, VSIDS + phase saving, Glucose-style LBD restarts and
+// clause-database reduction. Deterministic: budgets count conflicts.
 // Literal encoding: lit = (var << 1) | sign, sign 1 = negated; neg = lit ^ 1.
-function litVal(S, lit) {
-  const v = S.val[lit >> 1];
-  if (v === 0) return 0;
-  return (v === 1) === ((lit & 1) === 0) ? 1 : -1;
-}
-
 function makeCDCL(numVars) {
   const watches = [], binWatches = [];
   for (let i = 0; i < 2 * (numVars + 1); i++) { watches.push([]); binWatches.push([]); }
@@ -338,8 +332,12 @@ function makeCDCL(numVars) {
     phase: new Int8Array(numVars + 1),
     activity: new Float64Array(numVars + 1),
     seen: new Uint8Array(numVars + 1),
+    isBranch: new Uint8Array(numVars + 1),
+    lvlStamp: new Int32Array(numVars + 1), lvlGen: 0,
     trail: [], trailLim: [], qhead: 0,
-    clauses: [], watches, binWatches,
+    pool: new Int32Array(1 << 20), poolLen: 0,
+    cStart: [], cLen: [], cLbd: [], cLearnt: [], cDeleted: [],
+    watches, binWatches,
     conflicts: 0, propagations: 0, varInc: 1,
     heap: [], heapPos: new Int32Array(numVars + 1).fill(-1),
     ok: true,
@@ -393,16 +391,26 @@ function bumpVar(S, v) {
 }
 
 function addClause(S, lits, learnt, lbd) {
-  const ci = S.clauses.length;
-  S.clauses.push({ lits: Int32Array.from(lits), learnt: !!learnt, lbd: lbd || 0, deleted: false });
+  const ci = S.cStart.length;
+  if (S.poolLen + lits.length > S.pool.length) {
+    const np = new Int32Array(Math.max(S.pool.length * 2, S.poolLen + lits.length));
+    np.set(S.pool);
+    S.pool = np;
+  }
+  S.cStart.push(S.poolLen);
+  S.cLen.push(lits.length);
+  S.cLbd.push(lbd || 0);
+  S.cLearnt.push(learnt ? 1 : 0);
+  S.cDeleted.push(0);
+  for (let i = 0; i < lits.length; i++) S.pool[S.poolLen++] = lits[i];
   if (lits.length === 1) {
     if (!satEnqueue(S, lits[0], ci)) S.ok = false;
   } else if (lits.length === 2) {
     S.binWatches[lits[0]].push(lits[1], ci);
     S.binWatches[lits[1]].push(lits[0], ci);
   } else {
-    S.watches[lits[0]].push(ci);
-    S.watches[lits[1]].push(ci);
+    S.watches[lits[0]].push(ci, lits[1]);
+    S.watches[lits[1]].push(ci, lits[0]);
   }
   return ci;
 }
@@ -418,6 +426,7 @@ function satEnqueue(S, lit, reason) {
 }
 
 function satPropagate(S) {
+  const val = S.val, pool = S.pool;
   while (S.qhead < S.trail.length) {
     const lit = S.trail[S.qhead++];
     S.propagations++;
@@ -425,37 +434,42 @@ function satPropagate(S) {
     const bw = S.binWatches[falseLit];
     for (let i = 0; i < bw.length; i += 2) {
       const other = bw[i], ci = bw[i + 1];
-      if (S.clauses[ci].deleted) continue;
-      const v = litVal(S, other);
-      if (v === -1) return ci;
-      if (v === 0 && !satEnqueue(S, other, ci)) return ci;
+      if (S.cDeleted[ci]) continue;
+      const vv = val[other >> 1];
+      if (vv === 0) { if (!satEnqueue(S, other, ci)) return ci; }
+      else if ((vv === 1) !== ((other & 1) === 0)) return ci;
     }
     const ws = S.watches[falseLit];
     let i = 0, j = 0;
     while (i < ws.length) {
-      const ci = ws[i++];
-      const cl = S.clauses[ci];
-      if (cl.deleted) continue;
-      const lits = cl.lits;
-      if (lits[0] === falseLit) { lits[0] = lits[1]; lits[1] = falseLit; }
-      if (litVal(S, lits[0]) === 1) { ws[j++] = ci; continue; }
+      const ci = ws[i], blocker = ws[i + 1];
+      i += 2;
+      const bv = val[blocker >> 1];
+      if (bv !== 0 && (bv === 1) === ((blocker & 1) === 0)) { ws[j++] = ci; ws[j++] = blocker; continue; }
+      if (S.cDeleted[ci]) continue;
+      const st = S.cStart[ci], len = S.cLen[ci];
+      if (pool[st] === falseLit) { pool[st] = pool[st + 1]; pool[st + 1] = falseLit; }
+      const l0 = pool[st];
+      const v0 = val[l0 >> 1];
+      if (v0 !== 0 && (v0 === 1) === ((l0 & 1) === 0)) { ws[j++] = ci; ws[j++] = l0; continue; }
       let found = false;
-      for (let k = 2; k < lits.length; k++) {
-        if (litVal(S, lits[k]) !== -1) {
-          const t = lits[1]; lits[1] = lits[k]; lits[k] = t;
-          S.watches[lits[1]].push(ci);
+      for (let k = 2; k < len; k++) {
+        const lk = pool[st + k];
+        const vk = val[lk >> 1];
+        if (vk === 0 || (vk === 1) === ((lk & 1) === 0)) {
+          pool[st + 1] = lk; pool[st + k] = falseLit;
+          S.watches[lk].push(ci, l0);
           found = true; break;
         }
       }
       if (found) continue;
-      ws[j++] = ci;
-      const v0 = litVal(S, lits[0]);
-      if (v0 === -1) {
+      ws[j++] = ci; ws[j++] = l0;
+      if (v0 !== 0) {
         while (i < ws.length) ws[j++] = ws[i++];
         ws.length = j;
         return ci;
       }
-      if (!satEnqueue(S, lits[0], ci)) {
+      if (!satEnqueue(S, l0, ci)) {
         while (i < ws.length) ws[j++] = ws[i++];
         ws.length = j;
         return ci;
@@ -466,26 +480,26 @@ function satPropagate(S) {
   return -1;
 }
 
-
-// 1-UIP conflict analysis: returns {learnt, bt, lbd}; learnt[0] is the UIP.
+// 1-UIP conflict analysis with self-subsuming minimization of the learnt
+// clause. Returns {learnt, bt, lbd}; learnt[0] is the UIP literal.
 function analyze(S, confl) {
   const learnt = [0];
   let idx = S.trail.length - 1;
   let pathC = 0;
   let p = -1;
   let lbd = 0;
-  const lvlSeen = new Set();
+  S.lvlGen++;
   do {
-    const cl = S.clauses[confl];
-    for (let j = 0; j < cl.lits.length; j++) {
-      const lit = cl.lits[j], v = lit >> 1;
-      if (p !== -1 && v === (p >> 1)) continue; // the literal this clause implied
+    const st = S.cStart[confl], len = S.cLen[confl];
+    for (let j = 0; j < len; j++) {
+      const lit = S.pool[st + j], v = lit >> 1;
+      if (p !== -1 && v === (p >> 1)) continue;
       if (!S.seen[v] && S.level[v] > 0) {
         bumpVar(S, v);
         S.seen[v] = 1;
         if (S.level[v] >= S.trailLim.length) pathC++;
         else learnt.push(lit);
-        if (!lvlSeen.has(S.level[v])) { lvlSeen.add(S.level[v]); lbd++; }
+        if (S.lvlStamp[S.level[v]] !== S.lvlGen) { S.lvlStamp[S.level[v]] = S.lvlGen; lbd++; }
       }
     }
     while (!S.seen[S.trail[idx] >> 1]) idx--;
@@ -495,14 +509,50 @@ function analyze(S, confl) {
     confl = S.reason[p >> 1];
   } while (pathC > 0);
   learnt[0] = p ^ 1;
+  const orig = learnt.slice(1);
+  // minimization: drop literals implied by the rest of the clause
+  let absMask = 0;
+  for (let i = 1; i < learnt.length; i++) absMask |= 1 << (S.level[learnt[i] >> 1] & 31);
+  const stack = [], touched = [];
+  let w = 1;
+  for (let i = 1; i < learnt.length; i++) {
+    const lit = learnt[i];
+    if (S.reason[lit >> 1] < 0 || !litRedundant(S, lit, absMask, stack, touched)) learnt[w++] = lit;
+  }
+  learnt.length = w;
+  for (const lit of orig) S.seen[lit >> 1] = 0;
   let bt = 0, maxI = 1;
   for (let i = 1; i < learnt.length; i++) {
-    S.seen[learnt[i] >> 1] = 0;
     const lv = S.level[learnt[i] >> 1];
     if (lv > bt) { bt = lv; maxI = i; }
   }
   if (learnt.length > 1) { const t = learnt[1]; learnt[1] = learnt[maxI]; learnt[maxI] = t; }
   return { learnt, bt, lbd };
+}
+
+function litRedundant(S, lit, absMask, stack, touched) {
+  stack.length = 0;
+  touched.length = 0;
+  stack.push(lit);
+  while (stack.length) {
+    const ci = S.reason[stack.pop() >> 1];
+    if (ci < 0) { for (const v of touched) S.seen[v] = 0; return false; }
+    const st = S.cStart[ci], len = S.cLen[ci];
+    for (let j = 0; j < len; j++) {
+      const l2 = S.pool[st + j], v = l2 >> 1;
+      if (S.seen[v] !== 0 || S.level[v] === 0) continue;
+      if (S.reason[v] >= 0 && ((absMask >> (S.level[v] & 31)) & 1)) {
+        S.seen[v] = 2;
+        touched.push(v);
+        stack.push(l2);
+      } else {
+        for (const u of touched) S.seen[u] = 0;
+        return false;
+      }
+    }
+  }
+  for (const u of touched) S.seen[u] = 0;
+  return true;
 }
 
 function cancelUntil(S, level) {
@@ -513,7 +563,7 @@ function cancelUntil(S, level) {
     S.phase[v] = S.val[v];
     S.val[v] = 0;
     S.reason[v] = -1;
-    heapInsert(S, v);
+    if (S.isBranch[v]) heapInsert(S, v);
   }
   S.trail.length = target;
   S.trailLim.length = level;
@@ -526,9 +576,8 @@ function reduceDB(S) {
     const r = S.reason[lit >> 1];
     if (r >= 0) locked.add(r);
   }
-  for (let ci = 0; ci < S.clauses.length; ci++) {
-    const cl = S.clauses[ci];
-    if (cl.learnt && !cl.deleted && cl.lits.length > 2 && cl.lbd > 6 && !locked.has(ci)) cl.deleted = true;
+  for (let ci = 0; ci < S.cStart.length; ci++) {
+    if (S.cLearnt[ci] && !S.cDeleted[ci] && S.cLen[ci] > 2 && S.cLbd[ci] > 4 && !locked.has(ci)) S.cDeleted[ci] = 1;
   }
 }
 
@@ -559,7 +608,7 @@ function cdclSolve(S, conflictBudget) {
         cancelUntil(S, 0);
         lbdQueue.length = 0; lbdQueueSum = 0; sinceRestart = 0;
       }
-      if (S.conflicts % 1000 === 0) reduceDB(S);
+      if (S.conflicts % 1500 === 0) reduceDB(S);
     } else {
       let v = -1;
       while (S.heap.length) {
@@ -573,9 +622,6 @@ function cdclSolve(S, conflictBudget) {
   }
 }
 
-// DFA encoding of every line constraint. Cell vars first, then per-line
-// automaton state vars with exactly-one (sequential counter) and transition
-// clauses. Returns {nv, clauses, cellVar}.
 function buildEncoding(p) {
   let nv = 0;
   const cellVar = new Int32Array(p.w * p.h);
@@ -713,6 +759,7 @@ function solvePuzzle(p, conflictBudget) {
     const pr = (rowMarg[r][c] + colMarg[c][r]) / 2;
     sat.phase[v] = pr >= 0.5 ? 1 : -1;
     sat.activity[v] = 1 + 2 * (1 - Math.abs(2 * pr - 1));
+    sat.isBranch[v] = 1;
     heapInsert(sat, v);
   }
   const res = cdclSolve(sat, conflictBudget);
