@@ -362,8 +362,33 @@ function* placements(L, cells, bwdSnap, logF, logE, cap, state) {
   if (heap.length) state.capped = true;
 }
 
-// DFS: propagate, probe near the root, branch on the most constrained line
-// (its placements when few, else its most uncertain cell). Throws RESTART
+// Score a candidate placement of line (isRow,id): apply it, sum log placement
+// counts of the perpendicular lines, undo. -Infinity if any count is zero
+// (that placement can never extend to a solution; the line's weight rises).
+function scorePlacement(S, isRow, id, pl) {
+  const base = isRow ? id * S.w : id, stride = isRow ? 1 : S.w;
+  const n = isRow ? S.w : S.h;
+  const mark = S.trail.length;
+  for (let i = 0; i < n; i++) if (S.g[base + i * stride] === U) setCell(S, base + i * stride, pl[i], -1);
+  let score = 0;
+  for (let i = 0; i < n; i++) {
+    const ct = getCount(S, !isRow, i);
+    if (ct === 0) {
+      if (isRow) S.colW[i]++; else S.rowW[i]++;
+      undoTo(S, mark);
+      return -Infinity;
+    }
+    score += Math.log(ct);
+  }
+  undoTo(S, mark);
+  return score;
+}
+
+// DFS with lookahead placement branching: propagate, take the most
+// constrained line, generate its best placements by marginal order, score
+// each by perpendicular placement counts, eliminate infeasible ones, fix
+// cells all survivors agree on (only when enumeration is complete, which
+// keeps it sound), then branch on survivors best-first. Throws RESTART
 // when the node or work budget runs out.
 function dfs(S, ctx, depth) {
   if (++ctx.nodes > ctx.nodeLimit) throw RESTART;
@@ -372,17 +397,11 @@ function dfs(S, ctx, depth) {
   if (S.unk < S.best.unk) { S.best.unk = S.unk; S.best.grid.set(S.g); }
   if (S.unk === 0) return true;
   if (work >= ctx.budgetEnd) { undoTo(S, mark); throw RESTART; }
-  if (depth <= ctx.probeDepth || S.unk <= 900) {
-    if (!probe(S, Math.min(ctx.budgetEnd, work + ctx.probeSlice))) { undoTo(S, mark); return false; }
-    if (S.unk < S.best.unk) { S.best.unk = S.unk; S.best.grid.set(S.g); }
-    if (S.unk === 0) return true;
-    if (work >= ctx.budgetEnd) { undoTo(S, mark); throw RESTART; }
-  }
-  const L = pickLine(S);
-  if (L.count === 0 || L.id < 0) { undoTo(S, mark); return false; }
-  const line = L.isRow ? S.p.rows[L.id] : S.p.cols[L.id];
-  const base = L.isRow ? L.id * S.w : L.id, stride = L.isRow ? 1 : S.w;
-  if (L.count <= ctx.placeThresh) {
+  for (;;) {
+    const L = pickLine(S);
+    if (L.count === 0 || L.id < 0) { undoTo(S, mark); return false; }
+    const line = L.isRow ? S.p.rows[L.id] : S.p.cols[L.id];
+    const base = L.isRow ? L.id * S.w : L.id, stride = L.isRow ? 1 : S.w;
     const cells = new Int8Array(line.n);
     for (let i = 0; i < line.n; i++) cells[i] = S.g[base + i * stride];
     solveLine(line, S.g, base, stride, LO);
@@ -394,34 +413,48 @@ function dfs(S, ctx, depth) {
       logF[i] = Math.log(pr) + ctx.noise * (ctx.rand() - 0.5);
       logE[i] = Math.log(1 - pr) + ctx.noise * (ctx.rand() - 0.5);
     }
+    const K = depth < 4 ? 64 : 24;
     const pstate = { capped: false };
-    for (const pl of placements(line, cells, bwdSnap, logF, logE, 300, pstate)) {
+    const survivors = [];
+    for (const pl of placements(line, cells, bwdSnap, logF, logE, K, pstate)) {
+      const sc = scorePlacement(S, L.isRow, L.id, pl);
+      if (sc > -Infinity) survivors.push([sc + ctx.noise * (ctx.rand() - 0.5), pl]);
+      if (work >= ctx.budgetEnd) { undoTo(S, mark); throw RESTART; }
+    }
+    if (!survivors.length) {
+      if (pstate.capped) ctx.capped = true;
+      undoTo(S, mark);
+      return false;
+    }
+    survivors.sort((a, b) => b[0] - a[0]);
+    if (!pstate.capped) {
+      // Complete enumeration: cells all survivors agree on are forced.
+      let fixed = 0;
+      for (let i = 0; i < line.n; i++) {
+        if (S.g[base + i * stride] !== U) continue;
+        const v = survivors[0][1][i];
+        let agree = true;
+        for (let s = 1; s < survivors.length; s++) if (survivors[s][1][i] !== v) { agree = false; break; }
+        if (agree) { setCell(S, base + i * stride, v, -1); fixed++; }
+      }
+      if (fixed) {
+        if (!propagate(S)) { undoTo(S, mark); return false; }
+        if (S.unk < S.best.unk) { S.best.unk = S.unk; S.best.grid.set(S.g); }
+        if (S.unk === 0) return true;
+        continue;
+      }
+    } else {
+      ctx.capped = true;
+    }
+    for (const [, pl] of survivors) {
       const m2 = S.trail.length;
       for (let i = 0; i < line.n; i++) if (S.g[base + i * stride] === U) setCell(S, base + i * stride, pl[i], -1);
       if (dfs(S, ctx, depth + 1)) return true;
       undoTo(S, m2);
     }
-    if (pstate.capped) ctx.capped = true;
-  } else {
-    const marg = getMarginals(S, L.isRow, L.id);
-    let bi = -1, bd = Infinity;
-    for (let i = 0; i < line.n; i++) {
-      if (S.g[base + i * stride] !== U) continue;
-      const d = Math.abs(marg[i] - 0.5);
-      if (d < bd) { bd = d; bi = i; }
-    }
-    const idx = base + bi * stride;
-    let first = marg[bi] >= 0.5 ? F : E;
-    if (ctx.rand() < ctx.flipProb) first = first === F ? E : F;
-    for (const v of [first, first === F ? E : F]) {
-      const m2 = S.trail.length;
-      setCell(S, idx, v, -1);
-      if (dfs(S, ctx, depth + 1)) return true;
-      undoTo(S, m2);
-    }
+    undoTo(S, mark);
+    return false;
   }
-  undoTo(S, mark);
-  return false;
 }
 
 function luby(i) {
@@ -475,13 +508,10 @@ function solvePuzzle(p, budgetEnd) {
   if (!propagate(S)) return S;
   if (S.unk < S.best.unk) { S.best.unk = S.unk; S.best.grid.set(S.g); }
   const rootMark = S.trail.length;
-  if (greedy(S, Math.min(budgetEnd, work + p.w * p.h * 400))) return S;
-  undoTo(S, rootMark);
   for (let restart = 0; work < budgetEnd; restart++) {
     const ctx = {
-      budgetEnd, nodes: 0, nodeLimit: luby(restart + 1) * 150,
-      noise: Math.min(1.5, restart * 0.12), flipProb: Math.min(0.25, restart * 0.015),
-      probeDepth: 1, probeSlice: p.w * p.h * 60, placeThresh: 4000, capped: false,
+      budgetEnd, nodes: 0, nodeLimit: luby(restart + 1) * 200,
+      noise: Math.min(1.5, restart * 0.12), capped: false,
       rand: mulberry32((0x85ebca6b ^ Math.imul(p.w, 1315423911) ^ Math.imul(p.h, 2654435761) ^ Math.imul(restart + 1, 2246822519)) | 0),
     };
     try {
