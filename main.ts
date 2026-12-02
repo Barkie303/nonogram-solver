@@ -1082,6 +1082,16 @@ function lcgReduceDB(S) {
   learnt.sort((a, b) => S.cLbd[b] - S.cLbd[a]);
   const del = learnt.length >> 1;
   for (let i = 0; i < del; i++) S.cDeleted[learnt[i]] = 1;
+  // Bound the short-clause population: materialized reasons accumulate fast,
+  // and an unbounded database slows BCP on long searches.
+  const shorts = [];
+  for (let ci = 0; ci < S.cStart.length; ci++) {
+    if (!S.cDeleted[ci] && S.cLen[ci] <= KEEPLEN && S.cLbd[ci] > 2 && !locked.has(ci)) shorts.push(ci);
+  }
+  if (shorts.length > 80000) {
+    shorts.sort((a, b) => S.cLbd[b] - S.cLbd[a] || a - b);
+    for (let i = 0; i < shorts.length - 80000; i++) S.cDeleted[shorts[i]] = 1;
+  }
 }
 
 // Root probing with GAC+BCP: failed literals become learnt clauses.
