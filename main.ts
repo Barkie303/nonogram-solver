@@ -382,7 +382,7 @@ function makeLCG(p) {
     pool: new Int32Array(1 << 18), poolLen: 0,
     cStart: [], cLen: [], cLbd: [], cLearnt: [], cDeleted: [],
     watches, binWatches,
-    conflicts: 0, propagations: 0, lineSolves: 0, varInc: 1, tProp: 0, tAnalyze: 0, tPick: 0, tProbe: 0,
+    conflicts: 0, propagations: 0, lineSolves: 0, varInc: 1, tProp: 0, tAnalyze: 0, tPick: 0, tProbe: 0, cacheHit: 0, cacheMiss: 0, coreHit: 0, coreMiss: 0,
     heap: [], heapPos: new Int32Array(nv + 1).fill(-1),
     ok: true, bestCells: 0, bestGrid: new Int8Array(nv),
     streak: null, lineCache: new Array(p.h + p.w).fill(null),
@@ -505,21 +505,25 @@ function lcgGAC(S) {
     const stride = isRow ? 1 : p.w;
     S.lineSolves++;
     const cache = S.solveCache[id];
+    let m0 = 0, m1 = 0, m2 = 0, e0 = 0, e1 = 0, e2 = 0;
+    for (let i = 0; i < L.n; i++) {
+      const c = S.grid[base + i * stride];
+      if (c === F) { if (i < 32) m0 |= 1 << i; else if (i < 64) m1 |= 1 << (i - 32); else m2 |= 1 << (i - 64); }
+      else if (c === E) { if (i < 32) e0 |= 1 << i; else if (i < 64) e1 |= 1 << (i - 32); else e2 |= 1 << (i - 64); }
+    }
     let hit = null;
     for (const e of cache) {
-      let same = true;
-      for (let i = 0; i < L.n; i++) if (e.sig[i] !== S.grid[base + i * stride]) { same = false; break; }
-      if (same) { hit = e; break; }
+      if (e.m0 === m0 && e.m1 === m1 && e.m2 === m2 && e.e0 === e0 && e.e1 === e1 && e.e2 === e2) { hit = e; break; }
     }
     if (hit) {
+      S.cacheHit++;
       if (hit.contra) return id;
       LC_OUT.set(hit.out);
     } else {
+      S.cacheMiss++;
       const contra = solveLine(L, S.grid, base, stride, LC_OUT) < 0;
-      const sig = new Int8Array(L.n);
-      for (let i = 0; i < L.n; i++) sig[i] = S.grid[base + i * stride];
-      cache.push({ sig, out: LC_OUT.slice(0, L.n), contra });
-      if (cache.length > 8) cache.shift();
+      cache.push({ m0, m1, m2, e0, e1, e2, out: LC_OUT.slice(0, L.n), contra });
+      if (cache.length > 16) cache.shift();
       if (contra) return id;
     }
     for (let i = 0; i < L.n; i++) {
@@ -637,17 +641,20 @@ function genReason(S, v) {
   LCELL[vPos] = S.val[v] === 1 ? E : F;
   let core = null;
   const cacheKey = vPos * 2 + (S.val[v] === 1 ? 0 : 1);
-  const cached = S.coreCache[id] && S.coreCache[id][cacheKey];
-  if (cached) {
-    let valid = true;
-    for (let k = 0; k < cached.core.length; k++) {
-      const idx = base + cached.core[k] * stride;
-      if (S.val[idx + 1] === 0 || S.trailPos[idx + 1] >= myPos || S.grid[idx] !== cached.vals[k]) { valid = false; break; }
-    }
-    if (valid) {
-      const keep = new Set(cached.core);
-      for (const i of cand) if (!keep.has(i)) LCELL[i] = U;
-      if (propertyHolds(L)) core = cached.core;
+  const entries = S.coreCache[id] && S.coreCache[id][cacheKey];
+  if (entries) {
+    for (const cached of entries) {
+      let valid = true;
+      for (let k = 0; k < cached.core.length; k++) {
+        const idx = base + cached.core[k] * stride;
+        if (S.val[idx + 1] === 0 || S.trailPos[idx + 1] >= myPos || S.grid[idx] !== cached.vals[k]) { valid = false; break; }
+      }
+      if (valid) {
+        const keep = new Set(cached.core);
+        for (const i of cand) LCELL[i] = keep.has(i) ? S.grid[base + i * stride] : U;
+        LCELL[vPos] = S.val[v] === 1 ? E : F;
+        if (propertyHolds(L)) { core = cached.core; S.coreHit++; break; }
+      }
     }
   }
   if (!core) {
@@ -656,9 +663,13 @@ function genReason(S, v) {
       LCELL[i] = S.val[idx + 1] !== 0 && S.trailPos[idx + 1] < myPos ? S.grid[idx] : U;
     }
     LCELL[vPos] = S.val[v] === 1 ? E : F;
+    S.coreMiss++;
     core = greedyCore(L, cand);
     if (!S.coreCache[id]) S.coreCache[id] = {};
-    S.coreCache[id][cacheKey] = { core: core.slice(), vals: core.map((i) => S.grid[base + i * stride]) };
+    if (!S.coreCache[id][cacheKey]) S.coreCache[id][cacheKey] = [];
+    const arr = S.coreCache[id][cacheKey];
+    arr.push({ core: core.slice(), vals: core.map((i) => S.grid[base + i * stride]) });
+    if (arr.length > 4) arr.shift();
   }
   const lits = [(v << 1) | (S.val[v] === 1 ? 0 : 1)];
   for (const i of core) {
@@ -1102,14 +1113,9 @@ function lcgLookahead(S) {
       if (S.grid[idx] === U) cells.push({ v: idx + 1, unc: info.marg ? Math.abs(info.marg[i] - 0.5) : 0 });
     }
     cells.sort((a, b) => a.unc - b.unc);
-    for (let i = 0; i < Math.min(12, cells.length); i++) candSet.add(cells[i].v);
+    for (let i = 0; i < Math.min(8, cells.length); i++) candSet.add(cells[i].v);
   }
-  const popped = [];
-  while (S.heap.length && popped.length < 4) {
-    const v = heapPopMax(S);
-    if (S.val[v] === 0) { popped.push(v); candSet.add(v); }
-  }
-  for (const v of popped) heapInsert(S, v);
+
   if (!candSet.size) return null;
   let baseLevel = S.trailLim.length;
   let best = null, bestScore = -1;
@@ -1132,7 +1138,7 @@ function lcgLookahead(S) {
         if (confl2) return { conflict: confl2 };
         baseLevel = bt;
         failed = phase;
-        break;
+        return { retry: true };
       }
       if (t === 0) aF = S.trail.length; else aE = S.trail.length;
       lcgCancelUntil(S, baseLevel);
@@ -1184,7 +1190,7 @@ function lcgSolve(S, conflictBudget) {
       }
     }
     if (S.conflicts % 2000 === 0) lcgReduceDB(S);
-    if (S.conflicts % 5000 === 0) console.error('conf', S.conflicts, 'bestCells', S.bestCells, 'lineSolves', S.lineSolves, 'trail', S.trail.length, 'avgLbd', (lbdSum / Math.max(1, lbdCount)).toFixed(1));
+    if (S.conflicts % 5000 === 0) console.error('conf', S.conflicts, 'bestCells', S.bestCells, 'lineSolves', S.lineSolves, 'avgLbd', (lbdSum / Math.max(1, lbdCount)).toFixed(1), 'tProp', S.tProp.toFixed(0), 'tAnalyze', S.tAnalyze.toFixed(0), 'tPick', S.tPick.toFixed(0), 'cache', S.cacheHit + '/' + S.cacheMiss, 'core', S.coreHit + '/' + S.coreMiss);
     return 'ok';
   };
   for (;;) {
@@ -1203,8 +1209,9 @@ function lcgSolve(S, conflictBudget) {
       for (let v = 1; v <= S.nv; v++) if (S.val[v] !== 0) S.targetPhase[v] = S.val[v];
     }
     let v = -1, ph = 0;
-    if (S.lookahead && S.bestCells < S.nv * 0.6) {
+    if (S.lookahead && S.bestCells < S.nv * 0.6 && (S.decisionCount = (S.decisionCount || 0) + 1) % 2 === 0) {
       const la = lcgLookahead(S);
+      if (la && la.retry) continue;
       if (la && la.conflict) {
         const r = handleConflict(la.conflict);
         if (r === 'unsat') return false;
