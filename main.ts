@@ -690,6 +690,7 @@ function genConflict(S, id) {
 
 function reasonOf(S, v) {
   const r = S.reason[v];
+
   if (r >= 0) return [S.pool, S.cStart[r], S.cLen[r]];
   const lits = genReason(S, v);
   return [lits, 0, lits.length];
@@ -712,6 +713,13 @@ function lcgAnalyze(S, confl) {
   let p = -1;
   let lbd = 0;
   const grpSeen = new Set();
+  // Conflict may sit below the top level (placement probes): run 1-UIP at
+  // the highest level present in the conflict clause.
+  let curLevel = 0;
+  {
+    const [arr, off, len] = confl;
+    for (let j = 0; j < len; j++) { const lv = S.level[arr[off + j] >> 1]; if (lv > curLevel) curLevel = lv; }
+  }
   let cur = confl;
   do {
     const [arr, off, len] = cur;
@@ -721,18 +729,26 @@ function lcgAnalyze(S, confl) {
       if (!S.seen[v] && S.level[v] > 0) {
         lcgBump(S, v);
         S.seen[v] = 1;
-        if (S.level[v] >= S.trailLim.length) pathC++;
+        if (S.level[v] === curLevel) pathC++;
         else learnt.push(lit);
         const grp = S.levelGroup[S.level[v] - 1] || 0;
         if (!grpSeen.has(grp)) { grpSeen.add(grp); lbd++; }
       }
     }
+    if (pathC === 0) break;
     while (!S.seen[S.trail[idx] >> 1]) idx--;
     p = S.trail[idx--];
     S.seen[p >> 1] = 0;
     pathC--;
     if (pathC > 0) cur = reasonOf(S, p >> 1);
   } while (pathC > 0);
+  if (p === -1) {
+    // conflict entirely at level 0: return the conflict clause itself
+    const [arr, off, len] = confl;
+    const lits = [];
+    for (let j = 0; j < len; j++) lits.push(arr[off + j]);
+    return { learnt: lits, bt: 0, lbd: 0 };
+  }
   learnt[0] = p ^ 1;
   const orig = learnt.slice(1);
   let absMask = 0;
@@ -1015,27 +1031,44 @@ function lcgPlacements(S, lineId) {
 // keep the placement whose propagation assigns the most cells.
 // Returns {cells, idx} streak, {conflict} for the main loop, or null.
 function lcgPickStreakLA(S) {
-  const lineId = lcgPickLine(S);
-  if (lineId < 0) return null;
-  const placements = lcgPlacements(S, lineId);
+  const p = S.p;
+  const lineIds = [];
+  const infos = [];
+  for (let id = 0; id < p.h + p.w; id++) {
+    const info = lcgLineInfo(S, id);
+    if (info.count > 1) infos.push({ id, count: info.count });
+  }
+  infos.sort((a, b) => a.count - b.count);
+  for (let i = 0; i < Math.min(3, infos.length); i++) lineIds.push(infos[i].id);
+  if (!lineIds.length) return null;
+  const placements = [];
+  for (const lineId of lineIds) {
+    const pls = lcgPlacements(S, lineId);
+    for (let i = 0; i < Math.min(2, pls.length); i++) placements.push(pls[i]);
+  }
   if (!placements.length) return null;
   if (placements.length === 1) return { cells: placements[0], idx: 0 };
   const baseLevel = S.trailLim.length;
   let best = null, bestScore = -1;
   for (const cells of placements) {
+    let valid = true;
     for (const c of cells) {
+      if (S.val[c.v] !== 0) { if (S.val[c.v] !== c.phase) { valid = false; break; } continue; }
       S.trailLim.push(S.trail.length);
+      S.levelGroup[S.trailLim.length - 1] = ++S.groupCounter;
       lcgEnqueue(S, (c.v << 1) | (c.phase === 1 ? 0 : 1), -1);
     }
+    if (!valid) { lcgCancelUntil(S, baseLevel); continue; }
     const confl = lcgPropagate(S);
     if (confl) {
       const cl = confl.ci !== undefined ? [S.pool, S.cStart[confl.ci], S.cLen[confl.ci]] : (() => { const l = genConflict(S, confl.line); return [l, 0, l.length]; })();
-      const { learnt, lbd } = lcgAnalyze(S, cl);
-      lcgCancelUntil(S, baseLevel);
+      const { learnt, bt, lbd } = lcgAnalyze(S, cl);
+      lcgCancelUntil(S, bt);
       const ci = lcgAddClause(S, learnt, lbd);
       lcgEnqueue(S, learnt[0], ci);
       const confl2 = lcgPropagate(S);
       if (confl2) return { conflict: confl2 };
+      lcgCancelUntil(S, baseLevel);
       continue;
     }
     const score = S.trail.length;
@@ -1044,6 +1077,68 @@ function lcgPickStreakLA(S) {
   }
   if (!best) return lcgPickStreakLA(S);
   return { cells: best, idx: 0 };
+}
+
+
+// Cell lookahead decision: probe candidate cells both ways; failed literals
+// are learned; otherwise branch on the cell maximizing propagation product.
+// Returns {v, ph}, {conflict}, or null (no candidates).
+function lcgLookahead(S) {
+  const p = S.p;
+  const candSet = new Set();
+  const lineId = lcgPickLine(S);
+  if (lineId >= 0) {
+    const isRow = lineId < p.h;
+    const L = isRow ? p.rows[lineId] : p.cols[lineId - p.h];
+    const base = isRow ? lineId * p.w : lineId - p.h;
+    const stride = isRow ? 1 : p.w;
+    const info = lcgLineInfo(S, lineId);
+    const cells = [];
+    for (let i = 0; i < L.n; i++) {
+      const idx = base + i * stride;
+      if (S.grid[idx] === U) cells.push({ v: idx + 1, unc: info.marg ? Math.abs(info.marg[i] - 0.5) : 0 });
+    }
+    cells.sort((a, b) => a.unc - b.unc);
+    for (let i = 0; i < Math.min(12, cells.length); i++) candSet.add(cells[i].v);
+  }
+  const popped = [];
+  while (S.heap.length && popped.length < 4) {
+    const v = heapPopMax(S);
+    if (S.val[v] === 0) { popped.push(v); candSet.add(v); }
+  }
+  for (const v of popped) heapInsert(S, v);
+  if (!candSet.size) return null;
+  let baseLevel = S.trailLim.length;
+  let best = null, bestScore = -1;
+  for (const v of candSet) {
+    if (S.val[v] !== 0) continue;
+    let aF = -1, aE = -1, failed = 0;
+    for (let t = 0; t < 2; t++) {
+      const phase = t === 0 ? 1 : -1;
+      S.trailLim.push(S.trail.length);
+      S.levelGroup[S.trailLim.length - 1] = ++S.groupCounter;
+      lcgEnqueue(S, (v << 1) | (phase === 1 ? 0 : 1), -1);
+      const confl = lcgPropagate(S);
+      if (confl) {
+        const cl = confl.ci !== undefined ? [S.pool, S.cStart[confl.ci], S.cLen[confl.ci]] : (() => { const l = genConflict(S, confl.line); return [l, 0, l.length]; })();
+        const { learnt, bt, lbd } = lcgAnalyze(S, cl);
+        lcgCancelUntil(S, bt);
+        const ci = lcgAddClause(S, learnt, lbd);
+        lcgEnqueue(S, learnt[0], ci);
+        const confl2 = lcgPropagate(S);
+        if (confl2) return { conflict: confl2 };
+        baseLevel = bt;
+        failed = phase;
+        break;
+      }
+      if (t === 0) aF = S.trail.length; else aE = S.trail.length;
+      lcgCancelUntil(S, baseLevel);
+    }
+    if (failed) continue;
+    const score = (aF + 1) * (aE + 1);
+    if (score > bestScore) { bestScore = score; best = { v, ph: aF >= aE ? 1 : -1 }; }
+  }
+  return best;
 }
 
 // LCG search. Returns true (SAT), false (UNSAT), null (budget out).
@@ -1077,6 +1172,7 @@ function lcgSolve(S, conflictBudget) {
       S.restarts++;
     }
     if (S.conflicts % 2000 === 0) lcgReduceDB(S);
+    if (S.conflicts % 5000 === 0) console.error('conf', S.conflicts, 'bestCells', S.bestCells, 'lineSolves', S.lineSolves, 'trail', S.trail.length, 'avgLbd', (lbdSum / Math.max(1, lbdCount)).toFixed(1));
     return 'ok';
   };
   for (;;) {
@@ -1095,6 +1191,21 @@ function lcgSolve(S, conflictBudget) {
       for (let v = 1; v <= S.nv; v++) if (S.val[v] !== 0) S.targetPhase[v] = S.val[v];
     }
     let v = -1, ph = 0;
+    if (S.lookahead && S.bestCells < S.nv * 0.6 && false) {
+      const la = lcgLookahead(S);
+      if (la && la.conflict) {
+        const r = handleConflict(la.conflict);
+        if (r === 'unsat') return false;
+        if (r === 'budget') return null;
+        continue;
+      }
+      if (la) {
+        S.trailLim.push(S.trail.length);
+        S.levelGroup[S.trailLim.length - 1] = ++S.groupCounter;
+        lcgEnqueue(S, (la.v << 1) | (la.ph === 1 ? 0 : 1), -1);
+        continue;
+      }
+    }
     while (S.streak && S.streak.idx < S.streak.cells.length) {
       const c = S.streak.cells[S.streak.idx++];
       if (S.val[c.v] === 0) { v = c.v; ph = c.phase; break; }
@@ -1150,6 +1261,7 @@ function solvePuzzleLCG(p, conflictBudget) {
   }
   vars.sort((a, b) => S.activity[b] - S.activity[a]);
   S.probeVars = vars;
+  S.lookahead = true;
   for (let id = 0; id < p.h + p.w; id++) { S.inDirty[id] = 1; S.dirty.push(id); }
   if (lcgPropagate(S)) return { S: S0, conflicts: 0 };
   if (!lcgProbe(S, vars, 300000)) return { S: S0, conflicts: 0 };
@@ -1227,7 +1339,7 @@ function writeOut(id, p, g) {
   writeFileSync(join(OUT, id, 'solution.txt'), rows.join('\n') + '\n');
 }
 
-const TOTAL_CONFLICTS = 4000; // calibrated to stay well under the 60 s wall
+const TOTAL_CONFLICTS = 100000; // calibrated to stay well under the 60 s wall
 const ids = readdirSync(IN).sort().filter((id) => existsSync(join(IN, id, 'puzzle.txt')));
 const puzs = ids.map((id) => ({ id, p: parsePuzzle(readFileSync(join(IN, id, 'puzzle.txt'), 'utf8')) }));
 for (const { id, p } of puzs) writeOut(id, p, new Int8Array(p.w * p.h)); // well-formed fallback first
