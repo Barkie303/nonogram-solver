@@ -539,12 +539,12 @@ function lcgGAC(S) {
 // Interleaved propagation. Returns null, or {ci} clause conflict, or {line}.
 function lcgPropagate(S) {
   for (;;) {
-    const ci = lcgBCP(S);
+    const ci = S.probeMode ? -1 : lcgBCP(S);
     if (ci >= 0) return { ci };
     const gl = lcgGAC(S);
     if (gl >= 0) return { line: gl };
     if (gl === -2) return { capped: true };
-    if (S.qhead >= S.trail.length && !S.dirty.length) return null;
+    if (!S.dirty.length && (S.probeMode || S.qhead >= S.trail.length)) return null;
   }
 }
 
@@ -603,18 +603,42 @@ function propertyHolds(L) {
 // property encoded in LCELL survives without it.
 function greedyCore(L, cand) {
   const core = cand.slice();
+  reachSets(L, LCELL);
   for (;;) {
-    reachSets(L, LCELL);
-    let dropped = false;
+    let dropped = -1;
     for (let k = 0; k < core.length; k++) {
-      if (!pathThrough(L, core[k])) {
-        LCELL[core[k]] = U;
-        core.splice(k, 1);
-        dropped = true;
-        break;
-      }
+      if (!pathThrough(L, core[k])) { dropped = core[k]; core.splice(k, 1); break; }
     }
-    if (!dropped) return core;
+    if (dropped < 0) return core;
+    LCELL[dropped] = U;
+    reachSetsFrom(L, LCELL, dropped);
+  }
+}
+
+// Recompute FWD after position pos and BWD before it (FWD[pos], BWD[pos+1] stay valid).
+function reachSetsFrom(L, lc, pos) {
+  const { n, W } = L;
+  for (let i = pos; i < n; i++) {
+    const o = i * W, o1 = o + W, c = lc[i];
+    let carry = 0;
+    for (let w = 0; w < W; w++) {
+      const m = FWD[o + w];
+      let nm = 0;
+      if (c !== E) { const v = m & L.fillSrc[w]; nm |= (v << 1) | carry; carry = v >>> 31; }
+      if (c !== F) nm |= (m & L.gapM[w]) | ((m & L.endM[w]) << 1) | (w > 0 ? (FWD[o + w - 1] & L.endM[w - 1]) >>> 31 : 0);
+      FWD[o1 + w] = nm;
+    }
+  }
+  for (let i = pos; i >= 0; i--) {
+    const o = i * W, o1 = o + W, c = lc[i];
+    for (let w = 0; w < W; w++) {
+      const m = BWD[o1 + w];
+      const shr = (m >>> 1) | (w + 1 < W ? (BWD[o1 + w + 1] & 1) << 31 : 0);
+      let nm = 0;
+      if (c !== E) nm |= shr & L.fillSrc[w];
+      if (c !== F) nm |= (m & L.gapM[w]) | (shr & L.endM[w]);
+      BWD[o + w] = nm;
+    }
   }
 }
 
@@ -836,10 +860,10 @@ function lcgReduceDB(S) {
   }
   const learnt = [];
   for (let ci = 0; ci < S.cStart.length; ci++) {
-    if (!S.cDeleted[ci] && S.cLen[ci] > 2 && S.cLbd[ci] > 2 && !locked.has(ci)) learnt.push(ci);
+    if (!S.cDeleted[ci] && S.cLen[ci] > 2 && S.cLbd[ci] > 4 && !locked.has(ci)) learnt.push(ci);
   }
   learnt.sort((a, b) => S.cLbd[b] - S.cLbd[a]);
-  const del = learnt.length >> 1;
+  const del = (learnt.length / 3) | 0;
   for (let i = 0; i < del; i++) S.cDeleted[learnt[i]] = 1;
 }
 
@@ -1074,8 +1098,10 @@ function lcgPickStreakLA(S, attempt) {
       lcgEnqueue(S, (c.v << 1) | (c.phase === 1 ? 0 : 1), -1);
     }
     if (!valid) { lcgCancelUntil(S, baseLevel); continue; }
+    S.probeMode = true; S.gacCap = S.lineSolves + 350;
     const confl = lcgPropagate(S);
-    if (confl) {
+    S.probeMode = false; S.gacCap = 0;
+    if (confl && !confl.capped) {
       const cl = confl.ci !== undefined ? [S.pool, S.cStart[confl.ci], S.cLen[confl.ci]] : (() => { const l = genConflict(S, confl.line); return [l, 0, l.length]; })();
       const { learnt, bt, lbd } = lcgAnalyze(S, cl);
       lcgCancelUntil(S, bt);
@@ -1128,8 +1154,10 @@ function lcgLookahead(S) {
       S.trailLim.push(S.trail.length);
       S.levelGroup[S.trailLim.length - 1] = ++S.groupCounter;
       lcgEnqueue(S, (v << 1) | (phase === 1 ? 0 : 1), -1);
+      S.probeMode = true; S.gacCap = S.lineSolves + 350;
       const confl = lcgPropagate(S);
-      if (confl) {
+      S.probeMode = false; S.gacCap = 0;
+      if (confl && !confl.capped) {
         const cl = confl.ci !== undefined ? [S.pool, S.cStart[confl.ci], S.cLen[confl.ci]] : (() => { const l = genConflict(S, confl.line); return [l, 0, l.length]; })();
         const { learnt, bt, lbd } = lcgAnalyze(S, cl);
         lcgCancelUntil(S, bt);
@@ -1217,7 +1245,7 @@ function lcgSolve(S, conflictBudget) {
       for (let v = 1; v <= S.nv; v++) if (S.val[v] !== 0) S.targetPhase[v] = S.val[v];
     }
     let v = -1, ph = 0;
-    if (S.lookahead && S.bestCells < S.nv * 0.6 && (S.decisionCount = (S.decisionCount || 0) + 1) % 2 === 0) {
+    if (S.lookahead && S.bestCells < S.nv * 0.6 && S.restarts % 2 === 0 && (S.decisionCount = (S.decisionCount || 0) + 1) % 2 === 0) {
       const la = lcgLookahead(S);
       if (la && la.retry) continue;
       if (la && la.conflict) {
@@ -1240,7 +1268,7 @@ function lcgSolve(S, conflictBudget) {
     }
     if (v === -1) {
       const tk0 = performance.now();
-      const pick = lcgPickStreakLA(S);
+      const pick = S.useStreak ? lcgPickStreakLA(S) : null;
       S.tPick += performance.now() - tk0;
       if (pick && pick.conflict) {
         const r = handleConflict(pick.conflict);
@@ -1258,7 +1286,7 @@ function lcgSolve(S, conflictBudget) {
       }
       if (v === -1) return true;
       S.curGroup = -1;
-      ph = S.phase[v] === 1 ? 1 : -1;
+      ph = (S.targetPhase[v] !== 0 ? S.targetPhase[v] : S.phase[v]) === 1 ? 1 : -1;
     }
     S.trailLim.push(S.trail.length);
     S.levelGroup[S.trailLim.length - 1] = S.curGroup >= 0 ? S.curGroup : ++S.groupCounter;
@@ -1266,7 +1294,7 @@ function lcgSolve(S, conflictBudget) {
   }
 }
 
-function createSolver(p) {
+function createSolver(p, seed) {
   const S0 = makeSolver(p);
   for (let r = 0; r < p.h; r++) enqueue(S0, r);
   for (let c = 0; c < p.w; c++) enqueue(S0, p.h + c);
@@ -1274,6 +1302,7 @@ function createSolver(p) {
   if (S0.unk < S0.best.unk) { S0.best.unk = S0.unk; S0.best.grid.set(S0.g); }
   if (S0.unk === 0) return { p, S0, done: true, solved: true };
   const S = makeLCG(p);
+  if (seed) { let a = seed >>> 0; S.rng = () => { a = (a + 0x6d2b79f5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
   const empty = new Int8Array(p.w * p.h);
   const rowMarg = [], colMarg = [];
   for (let r = 0; r < p.h; r++) { const t = countLine(p.rows[r], empty, r * p.w, 1); marginals(p.rows[r], empty, r * p.w, 1, t); rowMarg.push(p.rows[r].marg.slice()); }
@@ -1290,6 +1319,7 @@ function createSolver(p) {
   S.probeVars = vars;
   S.initActivity = S.activity.slice();
   S.lookahead = true;
+  S.useStreak = DECISION_MODE !== 'vsids';
   for (let id = 0; id < p.h + p.w; id++) { S.inDirty[id] = 1; S.dirty.push(id); }
   return { p, S0, S, vars, done: false, solved: false, probed: false };
 }
@@ -1392,7 +1422,8 @@ function writeOut(id, p, g) {
   writeFileSync(join(OUT, id, 'solution.txt'), rows.join('\n') + '\n');
 }
 
-const TOTAL_UNITS = 1000000; // work units (conflicts + lineSolves/128), calibrated under the 60 s wall
+const TOTAL_UNITS = 1000000;
+const DECISION_MODE = 'alt'; // work units (conflicts + lineSolves/128), calibrated under the 60 s wall
 const ids = readdirSync(IN).sort().filter((id) => existsSync(join(IN, id, 'puzzle.txt')));
 const puzs = ids.map((id) => ({ id, p: parsePuzzle(readFileSync(join(IN, id, 'puzzle.txt'), 'utf8')) }));
 for (const { id, p } of puzs) writeOut(id, p, new Int8Array(p.w * p.h)); // well-formed fallback first
@@ -1411,14 +1442,31 @@ for (let phase = 0; phase < 3 && unitsLeft > 0; phase++) {
   if (!open.length) break;
   const weights = open.map((x) => {
     const frac = x.state.S ? x.state.S.bestCells / (x.p.w * x.p.h) : 0;
-    return frac * frac + 0.05;
+    return frac * frac * frac * frac + 0.02;
   });
   const wsum = weights.reduce((a, b) => a + b, 0);
   const phaseUnits = phase === 2 ? unitsLeft : Math.floor(unitsLeft * 0.6);
   open.forEach((x, i) => {
     const add = Math.max(200, Math.floor(phaseUnits * weights[i] / wsum));
     runSolver(x.state, solverUnits(x.state) + add);
+    if (x.state.solved) unitsLeft = TOTAL_UNITS - states.reduce((a, y) => a + solverUnits(y.state), 0);
   });
   unitsLeft = TOTAL_UNITS - states.reduce((a, x) => a + solverUnits(x.state), 0);
+}
+// final phase: seed portfolio on the most promising unsolved puzzle
+{
+  const open = states.filter((x) => !x.state.done && x.state.S);
+  if (open.length && unitsLeft > 500) {
+    open.sort((a, b) => b.state.S.bestCells / (b.p.w * b.p.h) - a.state.S.bestCells / (a.p.w * a.p.h));
+    const top = open[0];
+    const per = Math.floor(unitsLeft / 3);
+    runSolver(top.state, solverUnits(top.state) + per);
+    for (let sIdx = 1; sIdx <= 2 && !top.state.solved; sIdx++) {
+      const alt = createSolver(top.p, 0x9e3779b9 * sIdx + top.p.w * 131 + top.p.h);
+      runSolver(alt, per);
+      if (alt.solved) { top.state = alt; break; }
+      if (alt.S && alt.S.bestCells > top.state.S.bestCells) top.state = alt;
+    }
+  }
 }
 for (const x of states) writeOut(x.id, x.p, finalizeSolver(x.state));
