@@ -860,10 +860,10 @@ function lcgReduceDB(S) {
   }
   const learnt = [];
   for (let ci = 0; ci < S.cStart.length; ci++) {
-    if (!S.cDeleted[ci] && S.cLen[ci] > 2 && S.cLbd[ci] > 4 && !locked.has(ci)) learnt.push(ci);
+    if (!S.cDeleted[ci] && S.cLen[ci] > 2 && S.cLbd[ci] > 2 && !locked.has(ci)) learnt.push(ci);
   }
   learnt.sort((a, b) => S.cLbd[b] - S.cLbd[a]);
-  const del = (learnt.length / 3) | 0;
+  const del = learnt.length >> 1;
   for (let i = 0; i < del; i++) S.cDeleted[learnt[i]] = 1;
 }
 
@@ -1051,14 +1051,19 @@ function lcgPlacements(S, lineId) {
     if (!pl) return;
     let key = '';
     const cells = [];
+    let score = 0;
     for (let i = 0; i < L.n; i++) {
       const idx = base + i * stride;
-      if (g[idx] === U) { key += pl[i]; cells.push({ v: idx + 1, phase: pl[i] === F ? 1 : -1, conf: Math.abs(perp[i] - 0.5) }); }
+      if (g[idx] === U) {
+        key += pl[i];
+        cells.push({ v: idx + 1, phase: pl[i] === F ? 1 : -1, conf: Math.abs(perp[i] - 0.5) });
+        score += Math.log(Math.max(pl[i] === F ? perp[i] : 1 - perp[i], 1e-9));
+      }
     }
     if (!cells.length || seen.has(key)) return;
     seen.add(key);
     cells.sort((a, b) => b.conf - a.conf);
-    out.push(cells);
+    out.push({ cells, score });
   };
   add(bestPlacement(L, g, base, stride, perp));
   for (let k = 0; k < 5 && out.length < 4; k++) add(samplePlacement(L, g, base, stride, perp, S.rng));
@@ -1086,10 +1091,11 @@ function lcgPickStreakLA(S, attempt) {
     for (let i = 0; i < Math.min(2, pls.length); i++) placements.push(pls[i]);
   }
   if (!placements.length) return null;
-  if (placements.length === 1) return { cells: placements[0], idx: 0 };
+  if (placements.length === 1) return { cells: placements[0].cells, idx: 0 };
   const baseLevel = S.trailLim.length;
   let best = null, bestScore = -1;
-  for (const cells of placements) {
+  for (const pl of placements) {
+    const cells = pl.cells;
     let valid = true;
     for (const c of cells) {
       if (S.val[c.v] !== 0) { if (S.val[c.v] !== c.phase) { valid = false; break; } continue; }
@@ -1098,10 +1104,8 @@ function lcgPickStreakLA(S, attempt) {
       lcgEnqueue(S, (c.v << 1) | (c.phase === 1 ? 0 : 1), -1);
     }
     if (!valid) { lcgCancelUntil(S, baseLevel); continue; }
-    S.probeMode = true; S.gacCap = S.lineSolves + 350;
     const confl = lcgPropagate(S);
-    S.probeMode = false; S.gacCap = 0;
-    if (confl && !confl.capped) {
+    if (confl) {
       const cl = confl.ci !== undefined ? [S.pool, S.cStart[confl.ci], S.cLen[confl.ci]] : (() => { const l = genConflict(S, confl.line); return [l, 0, l.length]; })();
       const { learnt, bt, lbd } = lcgAnalyze(S, cl);
       lcgCancelUntil(S, bt);
@@ -1154,10 +1158,8 @@ function lcgLookahead(S) {
       S.trailLim.push(S.trail.length);
       S.levelGroup[S.trailLim.length - 1] = ++S.groupCounter;
       lcgEnqueue(S, (v << 1) | (phase === 1 ? 0 : 1), -1);
-      S.probeMode = true; S.gacCap = S.lineSolves + 350;
       const confl = lcgPropagate(S);
-      S.probeMode = false; S.gacCap = 0;
-      if (confl && !confl.capped) {
+      if (confl) {
         const cl = confl.ci !== undefined ? [S.pool, S.cStart[confl.ci], S.cLen[confl.ci]] : (() => { const l = genConflict(S, confl.line); return [l, 0, l.length]; })();
         const { learnt, bt, lbd } = lcgAnalyze(S, cl);
         lcgCancelUntil(S, bt);
@@ -1187,6 +1189,10 @@ function lcgSolve(S, conflictBudget) {
   const lbdQueue = [];
   let lbdQueueSum = 0;
   const handleConflict = (confl) => {
+    if (S.conflicts - (S.lastImprove || 0) > 4000 && S.trailLim.length > 0) {
+      S.lastImprove = S.conflicts;
+      S.forceDiversify = true;
+    }
     S.conflicts++;
     sinceRestart++;
     work += 40;
@@ -1209,7 +1215,8 @@ function lcgSolve(S, conflictBudget) {
       lbdQueue.length = 0; lbdQueueSum = 0; sinceRestart = 0;
       S.streak = null;
       S.restarts++;
-      S.randMode = S.restarts % 4;
+      S.randMode = S.forceDiversify ? 3 : S.restarts % 4;
+      S.forceDiversify = false;
       if (S.randMode > 0) {
         for (let v = 1; v <= S.nv; v++) S.activity[v] *= 0.85 + S.rng() * 0.3;
         S.heap.length = 0;
@@ -1217,6 +1224,9 @@ function lcgSolve(S, conflictBudget) {
         for (let v = 1; v <= S.nv; v++) if (S.val[v] === 0) heapInsert(S, v);
         const flipP = S.randMode === 3 ? 0.5 : 0.1;
         for (let v = 1; v <= S.nv; v++) if (S.rng() < flipP) S.phase[v] = -S.phase[v];
+        if (S.randMode === 3) {
+          for (let v = 1; v <= S.nv; v++) if (S.targetPhase[v] !== 0 && S.rng() < 0.7) S.phase[v] = S.targetPhase[v];
+        }
         if (S.randMode === 3 && S.initActivity) {
           for (let v = 1; v <= S.nv; v++) S.activity[v] = S.initActivity[v] * (0.7 + S.rng() * 0.6);
           S.heap.length = 0;
@@ -1241,6 +1251,7 @@ function lcgSolve(S, conflictBudget) {
     }
     if (S.trail.length > S.bestCells) {
       S.bestCells = S.trail.length;
+      S.lastImprove = S.conflicts;
       S.bestGrid.set(S.grid);
       for (let v = 1; v <= S.nv; v++) if (S.val[v] !== 0) S.targetPhase[v] = S.val[v];
     }
@@ -1318,7 +1329,7 @@ function createSolver(p, seed) {
   vars.sort((a, b) => S.activity[b] - S.activity[a]);
   S.probeVars = vars;
   S.initActivity = S.activity.slice();
-  S.lookahead = true;
+  S.lookahead = DECISION_MODE !== 'streak';
   S.useStreak = DECISION_MODE !== 'vsids';
   for (let id = 0; id < p.h + p.w; id++) { S.inDirty[id] = 1; S.dirty.push(id); }
   return { p, S0, S, vars, done: false, solved: false, probed: false };
@@ -1423,7 +1434,7 @@ function writeOut(id, p, g) {
 }
 
 const TOTAL_UNITS = 1000000;
-const DECISION_MODE = 'alt'; // work units (conflicts + lineSolves/128), calibrated under the 60 s wall
+const DECISION_MODE = 'streak'; // work units (conflicts + lineSolves/128), calibrated under the 60 s wall
 const ids = readdirSync(IN).sort().filter((id) => existsSync(join(IN, id, 'puzzle.txt')));
 const puzs = ids.map((id) => ({ id, p: parsePuzzle(readFileSync(join(IN, id, 'puzzle.txt'), 'utf8')) }));
 for (const { id, p } of puzs) writeOut(id, p, new Int8Array(p.w * p.h)); // well-formed fallback first
