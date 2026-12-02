@@ -387,7 +387,7 @@ function makeLCG(p) {
     ok: true, bestCells: 0, bestGrid: new Int8Array(nv),
     streak: null, lineCache: new Array(p.h + p.w).fill(null),
     solveCache: Array.from({ length: p.h + p.w }, () => []),
-    rng: mulberry32(1234567), restarts: 0, probeVars: [], lastProbeTrail: 0, coreCache: {},
+    rng: mulberry32(1234567), restarts: 0, probeVars: [], lastProbeTrail: 0, coreCache: {}, levelGroup: [], groupCounter: 0, curGroup: -1,
   };
 }
 
@@ -505,10 +505,9 @@ function lcgGAC(S) {
     S.lineSolves++;
     const cache = S.solveCache[id];
     let hit = null;
-    for (let i = 0; i < L.n; i++) LCELL[i] = S.grid[base + i * stride];
     for (const e of cache) {
       let same = true;
-      for (let i = 0; i < L.n; i++) if (e.sig[i] !== LCELL[i]) { same = false; break; }
+      for (let i = 0; i < L.n; i++) if (e.sig[i] !== S.grid[base + i * stride]) { same = false; break; }
       if (same) { hit = e; break; }
     }
     if (hit) {
@@ -516,8 +515,10 @@ function lcgGAC(S) {
       LC_OUT.set(hit.out);
     } else {
       const contra = solveLine(L, S.grid, base, stride, LC_OUT) < 0;
-      cache.push({ sig: LCELL.slice(0, L.n), out: LC_OUT.slice(0, L.n), contra });
-      if (cache.length > 4) cache.shift();
+      const sig = new Int8Array(L.n);
+      for (let i = 0; i < L.n; i++) sig[i] = S.grid[base + i * stride];
+      cache.push({ sig, out: LC_OUT.slice(0, L.n), contra });
+      if (cache.length > 8) cache.shift();
       if (contra) return id;
     }
     for (let i = 0; i < L.n; i++) {
@@ -710,7 +711,7 @@ function lcgAnalyze(S, confl) {
   let pathC = 0;
   let p = -1;
   let lbd = 0;
-  S.lvlGen++;
+  const grpSeen = new Set();
   let cur = confl;
   do {
     const [arr, off, len] = cur;
@@ -722,7 +723,8 @@ function lcgAnalyze(S, confl) {
         S.seen[v] = 1;
         if (S.level[v] >= S.trailLim.length) pathC++;
         else learnt.push(lit);
-        if (S.lvlStamp[S.level[v]] !== S.lvlGen) { S.lvlStamp[S.level[v]] = S.lvlGen; lbd++; }
+        const grp = S.levelGroup[S.level[v] - 1] || 0;
+        if (!grpSeen.has(grp)) { grpSeen.add(grp); lbd++; }
       }
     }
     while (!S.seen[S.trail[idx] >> 1]) idx--;
@@ -1109,7 +1111,7 @@ function lcgSolve(S, conflictBudget) {
         continue;
       }
       S.streak = pick;
-      if (S.streak) { const c = S.streak.cells[S.streak.idx++]; v = c.v; ph = c.phase; }
+      if (S.streak) { S.curGroup = ++S.groupCounter; const c = S.streak.cells[S.streak.idx++]; v = c.v; ph = c.phase; }
     }
     if (v === -1) {
       while (S.heap.length) {
@@ -1117,9 +1119,11 @@ function lcgSolve(S, conflictBudget) {
         if (S.val[cand] === 0) { v = cand; break; }
       }
       if (v === -1) return true;
+      S.curGroup = -1;
       ph = S.phase[v] === 1 ? 1 : -1;
     }
     S.trailLim.push(S.trail.length);
+    S.levelGroup[S.trailLim.length - 1] = S.curGroup >= 0 ? S.curGroup : ++S.groupCounter;
     lcgEnqueue(S, (v << 1) | (ph === 1 ? 0 : 1), -1);
   }
 }
