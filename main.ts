@@ -693,7 +693,7 @@ function makeLCG(p) {
     ok: true, bestCells: 0, bestGrid: new Int8Array(nv),
     streak: null, lineCache: new Array(p.h + p.w).fill(null),
     solveCache: Array.from({ length: p.h + p.w }, () => []),
-    rng: mulberry32(1234567), restarts: 0, probeVars: [],
+    rng: mulberry32(1234567), restarts: 0, probeVars: [], lastProbeTrail: 0,
   };
 }
 
@@ -1116,6 +1116,41 @@ function lcgProbe(S, vars, lineBudget) {
   return true;
 }
 
+
+// Node probing: like lcgProbe but at the current decision level; learnt
+// clauses backjump to their asserting level. Returns conflict or null.
+function lcgProbeNode(S, vars, lineBudget) {
+  const startLines = S.lineSolves;
+  let progress = true;
+  while (progress && S.lineSolves - startLines < lineBudget) {
+    progress = false;
+    for (const v of vars) {
+      if (S.val[v] !== 0) continue;
+      if (S.lineSolves - startLines >= lineBudget) break;
+      const baseLevel = S.trailLim.length;
+      for (let t = 0; t < 2; t++) {
+        const phase = t === 0 ? S.phase[v] : -S.phase[v];
+        S.trailLim.push(S.trail.length);
+        lcgEnqueue(S, (v << 1) | (phase === 1 ? 0 : 1), -1);
+        const confl = lcgPropagate(S);
+        if (confl) {
+          const cl = confl.ci !== undefined ? [S.pool, S.cStart[confl.ci], S.cLen[confl.ci]] : (() => { const l = genConflict(S, confl.line); return [l, 0, l.length]; })();
+          const { learnt, bt, lbd } = lcgAnalyze(S, cl);
+          lcgCancelUntil(S, bt);
+          const ci = lcgAddClause(S, learnt, lbd);
+          lcgEnqueue(S, learnt[0], ci);
+          const confl2 = lcgPropagate(S);
+          if (confl2) return confl2;
+          progress = true;
+          break;
+        }
+        lcgCancelUntil(S, baseLevel);
+      }
+    }
+  }
+  return null;
+}
+
 // Best placement for line L on grid g maximizing sum of log perp marginals.
 function bestPlacement(L, g, base, stride, perp) {
   const n = L.n, ns = L.S;
@@ -1310,6 +1345,7 @@ function lcgSolve(S, conflictBudget) {
       S.restarts++;
     }
     if (S.conflicts % 2000 === 0) lcgReduceDB(S);
+    if (S.conflicts % 5000 === 0) console.error('conf', S.conflicts, 'bestCells', S.bestCells, 'lineSolves', S.lineSolves, 'trail', S.trail.length, 'avgLbd', (lbdSum / Math.max(1, lbdCount)).toFixed(1));
     return 'ok';
   };
   for (;;) {
@@ -1324,6 +1360,20 @@ function lcgSolve(S, conflictBudget) {
       S.bestCells = S.trail.length;
       S.bestGrid.set(S.grid);
       for (let v = 1; v <= S.nv; v++) if (S.val[v] !== 0) S.targetPhase[v] = S.val[v];
+    }
+    if (S.trail.length > S.lastProbeTrail + 250) {
+      S.lastProbeTrail = S.trail.length;
+      const pc = lcgProbeNode(S, S.probeVars, 80000);
+      if (pc) {
+        const r = handleConflict(pc);
+        if (r === 'unsat') return false;
+        if (r === 'budget') return null;
+        continue;
+      }
+      if (S.trail.length > S.bestCells) {
+        S.bestCells = S.trail.length;
+        S.bestGrid.set(S.grid);
+      }
     }
     let v = -1, ph = 0;
     while (S.streak && S.streak.idx < S.streak.cells.length) {
