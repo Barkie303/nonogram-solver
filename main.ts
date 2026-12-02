@@ -49,18 +49,26 @@ function makeLine(clue, n) {
   for (const g of gaps) set(gapM, g);
   for (let b = 0, st = 0; b < clue.length; b++) { st += clue[b]; set(endM, st); st++; }
   set(accept, s - 1); if (lastEnd >= 0) set(accept, lastEnd);
-  return { n, S: s, W, nextF, nextE, fillSrc, gapM, endM, accept, marg: new Float64Array(n) };
+  const predF = new Int16Array(s).fill(-1), predE = new Int16Array(s).fill(-1);
+  for (let i = 0; i < s; i++) {
+    if (i > 0 && ((fillSrc[(i - 1) >> 5] >> ((i - 1) & 31)) & 1)) predF[i] = i - 1;
+    if ((gapM[i >> 5] >> (i & 31)) & 1) predE[i] = i;
+    else if (i > 0 && ((endM[(i - 1) >> 5] >> ((i - 1) & 31)) & 1)) predE[i] = i - 1;
+  }
+  return { n, S: s, W, nextF, nextE, fillSrc, gapM, endM, accept, predF, predE, marg: new Float64Array(n) };
 }
 
 // Shared DP scratch (single-threaded, no reentrancy).
 const FWD = new Uint32Array(72 * 4), BWD = new Uint32Array(72 * 4);
 const FC = new Float64Array(72 * 128), BC = new Float64Array(72 * 128);
 const LC = new Int8Array(256), LO = new Int8Array(256);
+const ACT = new Int16Array(72 * 160), ACTN = new Int32Array(72);
 
 // Exact line solve: forward/backward reachability. Cells read from g at
 // base + i*stride. Returns -1 on contradiction, else out[] gets forced cells.
 function solveLine(L, g, base, stride, out) {
   const { n, W } = L;
+  const fillSrc = L.fillSrc, gapM = L.gapM, endM = L.endM;
   work += n * W;
   FWD.fill(0, 0, (n + 1) * W); FWD[0] = 1;
   for (let i = 0; i < n; i++) {
@@ -69,8 +77,8 @@ function solveLine(L, g, base, stride, out) {
     for (let w = 0; w < W; w++) {
       const m = FWD[o + w];
       let nm = 0;
-      if (c !== E) { const v = m & L.fillSrc[w]; nm |= (v << 1) | carry; carry = v >>> 31; }
-      if (c !== F) nm |= (m & L.gapM[w]) | ((m & L.endM[w]) << 1) | (w > 0 ? (FWD[o + w - 1] & L.endM[w - 1]) >>> 31 : 0);
+      if (c !== E) { const v = m & fillSrc[w]; nm |= (v << 1) | carry; carry = v >>> 31; }
+      if (c !== F) nm |= (m & gapM[w]) | ((m & endM[w]) << 1) | (w > 0 ? (FWD[o + w - 1] & endM[w - 1]) >>> 31 : 0);
       FWD[o1 + w] = nm;
     }
   }
@@ -84,8 +92,8 @@ function solveLine(L, g, base, stride, out) {
       const m = BWD[o1 + w];
       const shr = (m >>> 1) | (w + 1 < W ? (BWD[o1 + w + 1] & 1) << 31 : 0);
       let nm = 0;
-      if (c !== E) nm |= shr & L.fillSrc[w];
-      if (c !== F) nm |= (m & L.gapM[w]) | (shr & L.endM[w]);
+      if (c !== E) nm |= shr & fillSrc[w];
+      if (c !== F) nm |= (m & gapM[w]) | (shr & endM[w]);
       BWD[o + w] = nm;
     }
   }
@@ -96,8 +104,8 @@ function solveLine(L, g, base, stride, out) {
     for (let w = 0; w < W; w++) {
       const b1 = BWD[o1 + w];
       const shr = (b1 >>> 1) | (w + 1 < W ? (BWD[o1 + w + 1] & 1) << 31 : 0);
-      canF |= FWD[o + w] & (shr & L.fillSrc[w]);
-      canE |= FWD[o + w] & ((b1 & L.gapM[w]) | (shr & L.endM[w]));
+      canF |= FWD[o + w] & (shr & fillSrc[w]);
+      canE |= FWD[o + w] & ((b1 & gapM[w]) | (shr & endM[w]));
     }
     out[i] = canF && !canE ? F : canE && !canF ? E : 0;
   }
@@ -109,13 +117,19 @@ function countLine(L, g, base, stride) {
   const { n, S } = L;
   work += (n * S) >> 2;
   FC.fill(0, 0, (n + 1) * S); FC[0] = 1;
+  ACT[0] = 0; ACTN[0] = 1;
+  const nextF = L.nextF, nextE = L.nextE;
   for (let i = 0; i < n; i++) {
     const o = i * S, o1 = o + S, c = g[base + i * stride];
-    for (let s = 0; s < S; s++) {
-      const v = FC[o + s]; if (!v) continue;
-      if (c !== E) { const t = L.nextF[s]; if (t >= 0) FC[o1 + t] += v; }
-      if (c !== F) { const t = L.nextE[s]; if (t >= 0) FC[o1 + t] += v; }
+    const ao = i * 160, ao1 = ao + 160;
+    let an = 0;
+    for (let ai = 0; ai < ACTN[i]; ai++) {
+      const s = ACT[ao + ai];
+      const v = FC[o + s];
+      if (c !== E) { const t = nextF[s]; if (t >= 0) { if (!FC[o1 + t]) ACT[ao1 + an++] = t; FC[o1 + t] += v; } }
+      if (c !== F) { const t = nextE[s]; if (t >= 0) { if (!FC[o1 + t]) ACT[ao1 + an++] = t; FC[o1 + t] += v; } }
     }
+    ACTN[i + 1] = an;
   }
   let total = 0;
   for (let s = 0; s < S; s++) if ((L.accept[s >> 5] >> (s & 31)) & 1) total += FC[n * S + s];
@@ -127,12 +141,15 @@ function marginals(L, g, base, stride, total) {
   const { n, S } = L;
   work += (n * S) >> 2;
   for (let s = 0; s < S; s++) BC[n * S + s] = (L.accept[s >> 5] >> (s & 31)) & 1;
+  const nextF = L.nextF, nextE = L.nextE;
   for (let i = n - 1; i >= 0; i--) {
     const o = i * S, o1 = o + S, c = g[base + i * stride];
-    for (let s = 0; s < S; s++) {
+    const ao = i * 160;
+    for (let ai = 0; ai < ACTN[i]; ai++) {
+      const s = ACT[ao + ai];
       let v = 0;
-      if (c !== E) { const t = L.nextF[s]; if (t >= 0) v += BC[o1 + t]; }
-      if (c !== F) { const t = L.nextE[s]; if (t >= 0) v += BC[o1 + t]; }
+      if (c !== E) { const t = nextF[s]; if (t >= 0) v += BC[o1 + t]; }
+      if (c !== F) { const t = nextE[s]; if (t >= 0) v += BC[o1 + t]; }
       BC[o + s] = v;
     }
   }
@@ -141,8 +158,8 @@ function marginals(L, g, base, stride, total) {
     if (c === F) { L.marg[i] = 1; continue; }
     if (c === E) { L.marg[i] = 0; continue; }
     let num = 0;
-    const o = i * S, o1 = o + S;
-    for (let s = 0; s < S; s++) { const t = L.nextF[s]; if (t >= 0 && FC[o + s]) num += FC[o + s] * BC[o1 + t]; }
+    const o = i * S, o1 = o + S, ao = i * 160;
+    for (let ai = 0; ai < ACTN[i]; ai++) { const s = ACT[ao + ai]; const t = nextF[s]; if (t >= 0) num += FC[o + s] * BC[o1 + t]; }
     L.marg[i] = total > 0 ? num / total : 0.5;
   }
 }
@@ -389,13 +406,21 @@ function makeLCG(p) {
     heap: [], heapPos: new Int32Array(nv + 1).fill(-1),
     ok: true, bestCells: 0, bestGrid: new Int8Array(nv),
     streak: null, lineCache: new Array(p.h + p.w).fill(null),
+    lineMF: Array.from({ length: p.h + p.w }, () => new Uint32Array(3)),
+    lineME: Array.from({ length: p.h + p.w }, () => new Uint32Array(3)),
     solveCache: Array.from({ length: p.h + p.w }, () => []),
+    lineState: new Array(p.h + p.w).fill(null),
     rng: mulberry32(1234567), restarts: 0, randMode: 0, gacCap: 0, probeVars: [], lastProbeTrail: 0, coreCache: {}, levelGroup: [], groupCounter: 0, curGroup: -1,
   };
 }
 
 function lcgMarkDirty(S, idx) {
   const p = S.p, r = (idx / p.w) | 0, c = idx % p.w;
+  const gv = S.grid[idx];
+  const mf = S.lineMF, me = S.lineME;
+  if (gv === F) { mf[r][c >> 5] |= 1 << (c & 31); me[r][c >> 5] &= ~(1 << (c & 31)); mf[p.h + c][r >> 5] |= 1 << (r & 31); me[p.h + c][r >> 5] &= ~(1 << (r & 31)); }
+  else if (gv === E) { me[r][c >> 5] |= 1 << (c & 31); mf[r][c >> 5] &= ~(1 << (c & 31)); me[p.h + c][r >> 5] |= 1 << (r & 31); mf[p.h + c][r >> 5] &= ~(1 << (r & 31)); }
+  else { mf[r][c >> 5] &= ~(1 << (c & 31)); me[r][c >> 5] &= ~(1 << (c & 31)); mf[p.h + c][r >> 5] &= ~(1 << (r & 31)); me[p.h + c][r >> 5] &= ~(1 << (r & 31)); }
   if (!S.inDirty[r]) { S.inDirty[r] = 1; S.dirty.push(r); }
   if (!S.inDirty[p.h + c]) { S.inDirty[p.h + c] = 1; S.dirty.push(p.h + c); }
 }
@@ -494,7 +519,222 @@ function lcgBCP(S) {
   return -1;
 }
 
-// GAC step: solve dirty lines until fixpoint (with per-line result cache).
+
+// One forward DP step: FWD[o+W..] from FWD[o..] under cell c. Returns changed.
+function fwdStep(FWD, o, W, c, fs, gm, em) {
+  const o1 = o + W;
+  if (W === 4) {
+    const m0 = FWD[o], m1 = FWD[o + 1], m2 = FWD[o + 2], m3 = FWD[o + 3];
+    let n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+    if (c !== E) { const v0 = m0 & fs[0]; n0 |= v0 << 1; const v1 = m1 & fs[1]; n1 |= (v1 << 1) | (v0 >>> 31); const v2 = m2 & fs[2]; n2 |= (v2 << 1) | (v1 >>> 31); const v3 = m3 & fs[3]; n3 |= (v3 << 1) | (v2 >>> 31); }
+    if (c !== F) { const e0 = m0 & em[0]; n0 |= (m0 & gm[0]) | (e0 << 1); const e1 = m1 & em[1]; n1 |= (m1 & gm[1]) | (e1 << 1) | (e0 >>> 31); const e2 = m2 & em[2]; n2 |= (m2 & gm[2]) | (e2 << 1) | (e1 >>> 31); const e3 = m3 & em[3]; n3 |= (m3 & gm[3]) | (e3 << 1) | (e2 >>> 31); }
+    const ch = n0 !== FWD[o1] || n1 !== FWD[o1 + 1] || n2 !== FWD[o1 + 2] || n3 !== FWD[o1 + 3];
+    FWD[o1] = n0; FWD[o1 + 1] = n1; FWD[o1 + 2] = n2; FWD[o1 + 3] = n3;
+    return ch;
+  }
+  if (W === 3) {
+    const m0 = FWD[o], m1 = FWD[o + 1], m2 = FWD[o + 2];
+    let n0 = 0, n1 = 0, n2 = 0;
+    if (c !== E) { const v0 = m0 & fs[0]; n0 |= v0 << 1; const v1 = m1 & fs[1]; n1 |= (v1 << 1) | (v0 >>> 31); const v2 = m2 & fs[2]; n2 |= (v2 << 1) | (v1 >>> 31); }
+    if (c !== F) { const e0 = m0 & em[0]; n0 |= (m0 & gm[0]) | (e0 << 1); const e1 = m1 & em[1]; n1 |= (m1 & gm[1]) | (e1 << 1) | (e0 >>> 31); const e2 = m2 & em[2]; n2 |= (m2 & gm[2]) | (e2 << 1) | (e1 >>> 31); }
+    const ch = n0 !== FWD[o1] || n1 !== FWD[o1 + 1] || n2 !== FWD[o1 + 2];
+    FWD[o1] = n0; FWD[o1 + 1] = n1; FWD[o1 + 2] = n2;
+    return ch;
+  }
+  if (W === 2) {
+    const m0 = FWD[o], m1 = FWD[o + 1];
+    let n0 = 0, n1 = 0;
+    if (c !== E) { const v0 = m0 & fs[0]; n0 |= v0 << 1; const v1 = m1 & fs[1]; n1 |= (v1 << 1) | (v0 >>> 31); }
+    if (c !== F) { const e0 = m0 & em[0]; n0 |= (m0 & gm[0]) | (e0 << 1); const e1 = m1 & em[1]; n1 |= (m1 & gm[1]) | (e1 << 1) | (e0 >>> 31); }
+    const ch = n0 !== FWD[o1] || n1 !== FWD[o1 + 1];
+    FWD[o1] = n0; FWD[o1 + 1] = n1;
+    return ch;
+  }
+  if (W === 1) {
+    const m0 = FWD[o];
+    let n0 = 0;
+    if (c !== E) n0 |= (m0 & fs[0]) << 1;
+    if (c !== F) n0 |= (m0 & gm[0]) | ((m0 & em[0]) << 1);
+    const ch = n0 !== FWD[o1];
+    FWD[o1] = n0;
+    return ch;
+  }
+  let carry = 0, carryE = 0, changed = false;
+  for (let w = 0; w < W; w++) {
+    const m = FWD[o + w];
+    let nm = 0;
+    if (c !== E) { const v = m & fs[w]; nm |= (v << 1) | carry; carry = v >>> 31; }
+    if (c !== F) { const ev = m & em[w]; nm |= (m & gm[w]) | (ev << 1) | carryE; carryE = ev >>> 31; }
+    if (nm !== FWD[o1 + w]) { FWD[o1 + w] = nm; changed = true; }
+  }
+  return changed;
+}
+
+// One backward DP step: BWD[o..] from BWD[o+W..] under cell c. Returns changed.
+function bwdStep(BWD, o, W, c, fs, gm, em) {
+  const o1 = o + W;
+  if (W === 4) {
+    const b0 = BWD[o1], b1 = BWD[o1 + 1], b2 = BWD[o1 + 2], b3 = BWD[o1 + 3];
+    const s0 = (b0 >>> 1) | ((b1 & 1) << 31), s1 = (b1 >>> 1) | ((b2 & 1) << 31), s2 = (b2 >>> 1) | ((b3 & 1) << 31), s3 = b3 >>> 1;
+    let n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+    if (c !== E) { n0 |= s0 & fs[0]; n1 |= s1 & fs[1]; n2 |= s2 & fs[2]; n3 |= s3 & fs[3]; }
+    if (c !== F) { n0 |= (b0 & gm[0]) | (s0 & em[0]); n1 |= (b1 & gm[1]) | (s1 & em[1]); n2 |= (b2 & gm[2]) | (s2 & em[2]); n3 |= (b3 & gm[3]) | (s3 & em[3]); }
+    const ch = n0 !== BWD[o] || n1 !== BWD[o + 1] || n2 !== BWD[o + 2] || n3 !== BWD[o + 3];
+    BWD[o] = n0; BWD[o + 1] = n1; BWD[o + 2] = n2; BWD[o + 3] = n3;
+    return ch;
+  }
+  if (W === 3) {
+    const b0 = BWD[o1], b1 = BWD[o1 + 1], b2 = BWD[o1 + 2];
+    const s0 = (b0 >>> 1) | ((b1 & 1) << 31), s1 = (b1 >>> 1) | ((b2 & 1) << 31), s2 = b2 >>> 1;
+    let n0 = 0, n1 = 0, n2 = 0;
+    if (c !== E) { n0 |= s0 & fs[0]; n1 |= s1 & fs[1]; n2 |= s2 & fs[2]; }
+    if (c !== F) { n0 |= (b0 & gm[0]) | (s0 & em[0]); n1 |= (b1 & gm[1]) | (s1 & em[1]); n2 |= (b2 & gm[2]) | (s2 & em[2]); }
+    const ch = n0 !== BWD[o] || n1 !== BWD[o + 1] || n2 !== BWD[o + 2];
+    BWD[o] = n0; BWD[o + 1] = n1; BWD[o + 2] = n2;
+    return ch;
+  }
+  if (W === 2) {
+    const b0 = BWD[o1], b1 = BWD[o1 + 1];
+    const s0 = (b0 >>> 1) | ((b1 & 1) << 31), s1 = b1 >>> 1;
+    let n0 = 0, n1 = 0;
+    if (c !== E) { n0 |= s0 & fs[0]; n1 |= s1 & fs[1]; }
+    if (c !== F) { n0 |= (b0 & gm[0]) | (s0 & em[0]); n1 |= (b1 & gm[1]) | (s1 & em[1]); }
+    const ch = n0 !== BWD[o] || n1 !== BWD[o + 1];
+    BWD[o] = n0; BWD[o + 1] = n1;
+    return ch;
+  }
+  if (W === 1) {
+    const b0 = BWD[o1];
+    const s0 = b0 >>> 1;
+    let n0 = 0;
+    if (c !== E) n0 |= s0 & fs[0];
+    if (c !== F) n0 |= (b0 & gm[0]) | (s0 & em[0]);
+    const ch = n0 !== BWD[o];
+    BWD[o] = n0;
+    return ch;
+  }
+  let changed = false;
+  for (let w = 0; w < W; w++) {
+    const m = BWD[o1 + w];
+    const shr = (m >>> 1) | (w + 1 < W ? (BWD[o1 + w + 1] & 1) << 31 : 0);
+    let nm = 0;
+    if (c !== E) nm |= shr & fs[w];
+    if (c !== F) nm |= (m & gm[w]) | (shr & em[w]);
+    if (nm !== BWD[o + w]) { BWD[o + w] = nm; changed = true; }
+  }
+  return changed;
+}
+
+// Forced value at position i given FWD[i*W], BWD[(i+1)*W]: F, E, or 0.
+function forcedAt(FWD, BWD, o, W, fs, gm, em) {
+  const o1 = o + W;
+  if (W === 4) {
+    const f0 = FWD[o], f1 = FWD[o + 1], f2 = FWD[o + 2], f3 = FWD[o + 3];
+    const b0 = BWD[o1], b1 = BWD[o1 + 1], b2 = BWD[o1 + 2], b3 = BWD[o1 + 3];
+    const s0 = (b0 >>> 1) | ((b1 & 1) << 31), s1 = (b1 >>> 1) | ((b2 & 1) << 31), s2 = (b2 >>> 1) | ((b3 & 1) << 31), s3 = b3 >>> 1;
+    const canF = (f0 & (s0 & fs[0])) | (f1 & (s1 & fs[1])) | (f2 & (s2 & fs[2])) | (f3 & (s3 & fs[3]));
+    const canE = (f0 & ((b0 & gm[0]) | (s0 & em[0]))) | (f1 & ((b1 & gm[1]) | (s1 & em[1]))) | (f2 & ((b2 & gm[2]) | (s2 & em[2]))) | (f3 & ((b3 & gm[3]) | (s3 & em[3])));
+    return canF && !canE ? F : canE && !canF ? E : 0;
+  }
+  if (W === 3) {
+    const f0 = FWD[o], f1 = FWD[o + 1], f2 = FWD[o + 2];
+    const b0 = BWD[o1], b1 = BWD[o1 + 1], b2 = BWD[o1 + 2];
+    const s0 = (b0 >>> 1) | ((b1 & 1) << 31), s1 = (b1 >>> 1) | ((b2 & 1) << 31), s2 = b2 >>> 1;
+    const canF = (f0 & (s0 & fs[0])) | (f1 & (s1 & fs[1])) | (f2 & (s2 & fs[2]));
+    const canE = (f0 & ((b0 & gm[0]) | (s0 & em[0]))) | (f1 & ((b1 & gm[1]) | (s1 & em[1]))) | (f2 & ((b2 & gm[2]) | (s2 & em[2])));
+    return canF && !canE ? F : canE && !canF ? E : 0;
+  }
+  if (W === 2) {
+    const f0 = FWD[o], f1 = FWD[o + 1];
+    const b0 = BWD[o1], b1 = BWD[o1 + 1];
+    const s0 = (b0 >>> 1) | ((b1 & 1) << 31), s1 = b1 >>> 1;
+    const canF = (f0 & (s0 & fs[0])) | (f1 & (s1 & fs[1]));
+    const canE = (f0 & ((b0 & gm[0]) | (s0 & em[0]))) | (f1 & ((b1 & gm[1]) | (s1 & em[1])));
+    return canF && !canE ? F : canE && !canF ? E : 0;
+  }
+  if (W === 1) {
+    const f0 = FWD[o], b0 = BWD[o1];
+    const s0 = b0 >>> 1;
+    const canF = f0 & (s0 & fs[0]);
+    const canE = f0 & ((b0 & gm[0]) | (s0 & em[0]));
+    return canF && !canE ? F : canE && !canF ? E : 0;
+  }
+  let canF = 0, canE = 0;
+  for (let w = 0; w < W; w++) {
+    const b1 = BWD[o1 + w];
+    const shr = (b1 >>> 1) | (w + 1 < W ? (BWD[o1 + w + 1] & 1) << 31 : 0);
+    canF |= FWD[o + w] & (shr & fs[w]);
+    canE |= FWD[o + w] & ((b1 & gm[w]) | (shr & em[w]));
+  }
+  return canF && !canE ? F : canE && !canF ? E : 0;
+}
+
+// Incremental exact line solve: per-line FWD/BWD reachability maintained
+// across calls; only the changed cell range is recomputed (with early exit
+// once reachability stabilizes). Returns the line state (out[] = forced
+// cells, contra flag).
+function solveLineIncr(S, id, L, base, stride) {
+  const { n, W } = L;
+  const g = S.grid;
+  let st = S.lineState[id];
+  if (!st) {
+    st = { fwd: new Uint32Array((n + 1) * W), bwd: new Uint32Array((n + 1) * W), out: new Int8Array(n), contra: false, mf: new Uint32Array(3), me: new Uint32Array(3), valid: false, bwdValid: false };
+    S.lineState[id] = st;
+  }
+  const mf = S.lineMF[id], me = S.lineME[id];
+  let first = -1, last = -1;
+  for (let wi = 0; wi < 3; wi++) {
+    const d = (mf[wi] ^ st.mf[wi]) | (me[wi] ^ st.me[wi]);
+    if (d) {
+      const lo = wi * 32 + (31 - Math.clz32(d & -d));
+      const hi = wi * 32 + (31 - Math.clz32(d));
+      if (first < 0 || lo < first) first = lo;
+      if (hi > last) last = hi;
+    }
+  }
+  if (st.valid && first < 0) { S.cacheHit++; return st; }
+  S.cacheMiss++;
+  const FWD = st.fwd, BWD = st.bwd;
+  const wasValid = st.valid;
+  if (!wasValid) { FWD.fill(0); FWD[0] = 1; for (let w = 0; w < W; w++) BWD[n * W + w] = L.accept[w]; first = 0; last = n - 1; }
+  const fillSrc = L.fillSrc, gapM = L.gapM, endM = L.endM;
+  let fwdEnd = first, reachedEnd = false;
+  for (let i = first; i < n; i++) {
+    const changed = fwdStep(FWD, i * W, W, g[base + i * stride], fillSrc, gapM, endM);
+    work += W;
+    if (changed) fwdEnd = i + 1;
+    else if (wasValid && i >= last) break;
+    if (i === n - 1) reachedEnd = true;
+  }
+  if (reachedEnd) {
+    let acc = 0;
+    for (let w = 0; w < W; w++) acc |= FWD[n * W + w] & L.accept[w];
+    st.contra = acc === 0;
+  }
+  st.mf.set(mf); st.me.set(me); st.valid = true;
+  if (st.contra) { st.bwdValid = false; st.outStale = true; return st; }
+  let bwdStart = 0;
+  const bwdFrom = st.bwdValid ? last : n - 1;
+  for (let i = bwdFrom; i >= 0; i--) {
+    const changed = bwdStep(BWD, i * W, W, g[base + i * stride], fillSrc, gapM, endM);
+    work += W;
+    if (changed) bwdStart = i;
+    else if (st.bwdValid && i <= first) break;
+  }
+  st.bwdValid = true;
+  const fullRescan = !wasValid || st.outStale;
+  st.outStale = false;
+  const lo = fullRescan ? 0 : Math.max(0, Math.min(first, bwdStart - 1));
+  const hi = fullRescan ? n - 1 : Math.min(n - 1, Math.max(last, fwdEnd));
+  for (let i = lo; i <= hi; i++) {
+    if (g[base + i * stride] !== U) { st.out[i] = 0; continue; }
+    st.out[i] = forcedAt(FWD, BWD, i * W, W, fillSrc, gapM, endM);
+    work += W;
+  }
+  return st;
+}
+
+// GAC step: solve dirty lines until fixpoint (incremental per-line state).
 // Returns conflict line id or -1.
 function lcgGAC(S) {
   const p = S.p;
@@ -507,32 +747,13 @@ function lcgGAC(S) {
     const base = isRow ? id * p.w : id - p.h;
     const stride = isRow ? 1 : p.w;
     S.lineSolves++;
-    const cache = S.solveCache[id];
-    let m0 = 0, m1 = 0, m2 = 0, e0 = 0, e1 = 0, e2 = 0;
+    const st = solveLineIncr(S, id, L, base, stride);
+    if (st.contra) return id;
+    const out = st.out;
     for (let i = 0; i < L.n; i++) {
-      const c = S.grid[base + i * stride];
-      if (c === F) { if (i < 32) m0 |= 1 << i; else if (i < 64) m1 |= 1 << (i - 32); else m2 |= 1 << (i - 64); }
-      else if (c === E) { if (i < 32) e0 |= 1 << i; else if (i < 64) e1 |= 1 << (i - 32); else e2 |= 1 << (i - 64); }
-    }
-    let hit = null;
-    for (const e of cache) {
-      if (e.m0 === m0 && e.m1 === m1 && e.m2 === m2 && e.e0 === e0 && e.e1 === e1 && e.e2 === e2) { hit = e; break; }
-    }
-    if (hit) {
-      S.cacheHit++;
-      if (hit.contra) return id;
-      LC_OUT.set(hit.out);
-    } else {
-      S.cacheMiss++;
-      const contra = solveLine(L, S.grid, base, stride, LC_OUT) < 0;
-      cache.push({ m0, m1, m2, e0, e1, e2, out: LC_OUT.slice(0, L.n), contra });
-      if (cache.length > 16) cache.shift();
-      if (contra) return id;
-    }
-    for (let i = 0; i < L.n; i++) {
-      if (LC_OUT[i] !== 0) {
+      if (out[i] !== 0) {
         const idx = base + i * stride;
-        if (S.grid[idx] === U) lcgEnqueue(S, ((idx + 1) << 1) | (LC_OUT[i] === F ? 0 : 1), -(id + 2));
+        if (S.grid[idx] === U) lcgEnqueue(S, ((idx + 1) << 1) | (out[i] === F ? 0 : 1), -(id + 2));
       }
     }
   }
@@ -621,27 +842,14 @@ function greedyCore(L, cand) {
 // Recompute FWD after position pos and BWD before it (FWD[pos], BWD[pos+1] stay valid).
 function reachSetsFrom(L, lc, pos) {
   const { n, W } = L;
+  const fs = L.fillSrc, gm = L.gapM, em = L.endM;
   for (let i = pos; i < n; i++) {
-    const o = i * W, o1 = o + W, c = lc[i];
-    let carry = 0;
-    for (let w = 0; w < W; w++) {
-      const m = FWD[o + w];
-      let nm = 0;
-      if (c !== E) { const v = m & L.fillSrc[w]; nm |= (v << 1) | carry; carry = v >>> 31; }
-      if (c !== F) nm |= (m & L.gapM[w]) | ((m & L.endM[w]) << 1) | (w > 0 ? (FWD[o + w - 1] & L.endM[w - 1]) >>> 31 : 0);
-      FWD[o1 + w] = nm;
-    }
+    const changed = fwdStep(FWD, i * W, W, lc[i], fs, gm, em);
+    if (!changed && i > pos) break;
   }
   for (let i = pos; i >= 0; i--) {
-    const o = i * W, o1 = o + W, c = lc[i];
-    for (let w = 0; w < W; w++) {
-      const m = BWD[o1 + w];
-      const shr = (m >>> 1) | (w + 1 < W ? (BWD[o1 + w + 1] & 1) << 31 : 0);
-      let nm = 0;
-      if (c !== E) nm |= shr & L.fillSrc[w];
-      if (c !== F) nm |= (m & L.gapM[w]) | (shr & L.endM[w]);
-      BWD[o + w] = nm;
-    }
+    const changed = bwdStep(BWD, i * W, W, lc[i], fs, gm, em);
+    if (!changed && i < pos) break;
   }
 }
 
@@ -677,12 +885,7 @@ function genReason(S, v) {
         const idx = base + cached.core[k] * stride;
         if (S.val[idx + 1] === 0 || S.trailPos[idx + 1] >= myPos || S.grid[idx] !== cached.vals[k]) { valid = false; break; }
       }
-      if (valid) {
-        const keep = new Set(cached.core);
-        for (const i of cand) LCELL[i] = keep.has(i) ? S.grid[base + i * stride] : U;
-        LCELL[vPos] = S.val[v] === 1 ? E : F;
-        if (propertyHolds(L)) { core = cached.core; S.coreHit++; break; }
-      }
+      if (valid) { core = cached.core; S.coreHit++; break; }
     }
   }
   if (!core) {
@@ -703,6 +906,13 @@ function genReason(S, v) {
   for (const i of core) {
     const idx = base + i * stride;
     lits.push(((idx + 1) << 1) | (S.val[idx + 1] === 1 ? 1 : 0));
+  }
+  S.statCore = (S.statCore || 0) + core.length; S.statCoreN = (S.statCoreN || 0) + 1;
+  if (SHORTREASON && lits.length <= SHORTREASON) {
+    const ci = lcgAddClause(S, lits, lbdOfLits(S, lits));
+    S.reason[v] = ci;
+    S.reasonLits[v] = null;
+    return lits;
   }
   S.reasonLits[v] = lits;
   return lits;
@@ -725,6 +935,10 @@ function genConflict(S, id) {
   for (const i of core) {
     const idx = base + i * stride;
     lits.push(((idx + 1) << 1) | (S.val[idx + 1] === 1 ? 1 : 0));
+  }
+  S.statCore = (S.statCore || 0) + core.length; S.statCoreN = (S.statCoreN || 0) + 1;
+  if (SHORTREASON && lits.length <= SHORTREASON) {
+    lcgAddClause(S, lits, lbdOfLits(S, lits));
   }
   return lits;
 }
@@ -772,7 +986,7 @@ function lcgAnalyze(S, confl) {
         S.seen[v] = 1;
         if (S.level[v] === curLevel) pathC++;
         else learnt.push(lit);
-        const grp = S.levelGroup[S.level[v] - 1] || 0;
+        const grp = TRUE_LBD ? S.level[v] : (S.levelGroup[S.level[v] - 1] || 0);
         if (!grpSeen.has(grp)) { grpSeen.add(grp); lbd++; }
       }
     }
@@ -863,7 +1077,7 @@ function lcgReduceDB(S) {
   }
   const learnt = [];
   for (let ci = 0; ci < S.cStart.length; ci++) {
-    if (!S.cDeleted[ci] && S.cLen[ci] > 2 && S.cLbd[ci] > 2 && !locked.has(ci)) learnt.push(ci);
+    if (!S.cDeleted[ci] && S.cLen[ci] > 2 && S.cLbd[ci] > 2 && !locked.has(ci) && !(KEEPLEN && S.cLen[ci] <= KEEPLEN)) learnt.push(ci);
   }
   learnt.sort((a, b) => S.cLbd[b] - S.cLbd[a]);
   const del = learnt.length >> 1;
@@ -938,25 +1152,46 @@ function lcgProbeNode(S, vars, lineBudget) {
   return null;
 }
 
+
+// Explain why var x is true in the current branch: clause (xLit, negations of
+// leaf antecedents at levels <= baseLevel or decisions above it).
+const EXPL_STAMP = new Int32Array(10000);
+let explGen = 0;
+
+function lbdOfLits(S, lits) {
+  const seen = new Set();
+  let lbd = 0;
+  for (const l of lits) { const lv = S.level[l >> 1]; if (!seen.has(lv)) { seen.add(lv); lbd++; } }
+  return lbd;
+}
+
+// Consensus probing: probe candidate vars both ways with full propagation.
+// Failed branches learn clauses; vars assigned identically in both branches
+// are implied — fixed via resolvent clauses at the base level.
+
+// Candidate vars for consensus probing: unassigned cells of the most
+// constrained lines, most uncertain first, plus top-activity vars.
+
 // Best placement for line L on grid g maximizing sum of log perp marginals.
+const BP_DP = [new Float64Array(256), new Float64Array(256)];
+const BP_CH = new Int16Array(72 * 256);
 function bestPlacement(L, g, base, stride, perp) {
   const n = L.n, ns = L.S;
   const NEG = -1e18;
-  let dp = new Float64Array(ns).fill(NEG);
+  let dp = BP_DP[0], ndp = BP_DP[1];
+  dp.fill(NEG, 0, ns);
   dp[0] = 0;
-  const choice = [];
   for (let i = 0; i < n; i++) {
-    const ndp = new Float64Array(ns).fill(NEG);
-    const ch = new Int8Array(ns).fill(-1);
+    ndp.fill(NEG, 0, ns);
+    const cho = i * 256;
     const cell = g[base + i * stride];
     const sF = Math.log(Math.max(perp[i], 1e-9)), sE = Math.log(Math.max(1 - perp[i], 1e-9));
     for (let s = 0; s < ns; s++) {
       if (dp[s] === NEG) continue;
-      if (cell !== E) { const t = L.nextF[s]; if (t >= 0 && dp[s] + sF > ndp[t]) { ndp[t] = dp[s] + sF; ch[t] = s * 2; } }
-      if (cell !== F) { const t = L.nextE[s]; if (t >= 0 && dp[s] + sE > ndp[t]) { ndp[t] = dp[s] + sE; ch[t] = s * 2 + 1; } }
+      if (cell !== E) { const t = L.nextF[s]; if (t >= 0 && dp[s] + sF > ndp[t]) { ndp[t] = dp[s] + sF; BP_CH[cho + t] = s * 2; } }
+      if (cell !== F) { const t = L.nextE[s]; if (t >= 0 && dp[s] + sE > ndp[t]) { ndp[t] = dp[s] + sE; BP_CH[cho + t] = s * 2 + 1; } }
     }
-    choice.push(ch);
-    dp = ndp;
+    const tmp = dp; dp = ndp; ndp = tmp;
   }
   let bs = -1, bv = NEG;
   for (let s = 0; s < ns; s++) if (((L.accept[s >> 5] >> (s & 31)) & 1) && dp[s] > bv) { bv = dp[s]; bs = s; }
@@ -964,7 +1199,7 @@ function bestPlacement(L, g, base, stride, perp) {
   const out = new Int8Array(n);
   let s = bs;
   for (let i = n - 1; i >= 0; i--) {
-    const c = choice[i][s];
+    const c = BP_CH[i * 256 + s];
     out[i] = (c & 1) ? E : F;
     s = c >> 1;
   }
@@ -999,15 +1234,17 @@ function samplePlacement(L, g, base, stride, perp, rng) {
     const o = i * ns, cell = g[base + i * stride];
     const wF = Math.max(perp[i], 1e-9), wE = Math.max(1 - perp[i], 1e-9);
     let pF = 0, pE = 0, sF = -1, sE = -1;
-    for (let t = 0; t < ns; t++) {
-      if (cell !== E && L.nextF[t] === s) { pF = FC[o + t] * wF; sF = t; }
-      if (cell !== F && L.nextE[t] === s) { pE = FC[o + t] * wE; sE = t; }
-    }
+    if (cell !== E) { const t = L.predF[s]; if (t >= 0) { pF = FC[o + t] * wF; sF = t; } }
+    if (cell !== F) { const t = L.predE[s]; if (t >= 0) { pE = FC[o + t] * wE; sE = t; } }
     if (pF + pE <= 0) return null;
     if (rng() * (pF + pE) < pF) { out[i] = F; s = sF; } else { out[i] = E; s = sE; }
   }
   return out;
 }
+
+
+// Incremental count+marginals: per-line FC/BC/num state, recompute only
+// rows affected by changed cells. Bit-identical to countLine+marginals.
 
 function lcgLineInfo(S, id) {
   const p = S.p, g = S.grid;
@@ -1028,6 +1265,10 @@ function lcgLineInfo(S, id) {
   return info;
 }
 
+function lcgLineMarg(S, id) {
+  return lcgLineInfo(S, id).marg;
+}
+
 function lcgPickLine(S) {
   const p = S.p;
   let bestLine = -1, bestCount = Infinity;
@@ -1046,8 +1287,8 @@ function lcgPlacements(S, lineId) {
   const base = isRow ? lineId * p.w : lineId - p.h;
   const stride = isRow ? 1 : p.w;
   const perp = [];
-  if (isRow) { for (let c = 0; c < p.w; c++) { const ci = lcgLineInfo(S, p.h + c); perp.push(ci.marg ? ci.marg[lineId] : 0.5); } }
-  else { for (let r = 0; r < p.h; r++) { const ri = lcgLineInfo(S, r); perp.push(ri.marg ? ri.marg[lineId - p.h] : 0.5); } }
+  if (isRow) { for (let c = 0; c < p.w; c++) { const m = lcgLineMarg(S, p.h + c); let pv = m ? m[lineId] : 0.5; if (BPBLEND > 0 && S.belief) pv = (1 - BPBLEND) * pv + BPBLEND * S.belief[lineId * p.w + c]; perp.push(pv); } }
+  else { for (let r = 0; r < p.h; r++) { const m = lcgLineMarg(S, r); let pv = m ? m[lineId - p.h] : 0.5; if (BPBLEND > 0 && S.belief) pv = (1 - BPBLEND) * pv + BPBLEND * S.belief[r * p.w + lineId - p.h]; perp.push(pv); } }
   const seen = new Set();
   const out = [];
   const add = (pl) => {
@@ -1073,6 +1314,20 @@ function lcgPlacements(S, lineId) {
   return out;
 }
 
+
+// Placement nogood: resolve a placement-probe conflict back to placement
+// decision cells + base-level antecedents. Returns {lits, core} where core
+// holds the placement decision vars involved.
+
+// Minimize a placement core by re-propagation tests; returns nogood lits.
+
+
+// Enumerate all placements of a line consistent with the grid (cap+1 abort).
+
+// Placement consensus: probe every placement of a constrained line; learn
+// from failures; fix cells assigned identically under all placements via
+// tree-resolution clauses. Returns {conflict}, {progress}, or null.
+
 // Lookahead streak pick: probe candidate placements, learn from failures,
 // keep the placement whose propagation assigns the most cells.
 // Returns {cells, idx} streak, {conflict} for the main loop, or null.
@@ -1086,12 +1341,12 @@ function lcgPickStreakLA(S, attempt) {
     if (info.count > 1) infos.push({ id, count: info.count });
   }
   infos.sort((a, b) => a.count - b.count);
-  for (let i = 0; i < Math.min(3, infos.length); i++) lineIds.push(infos[i].id);
+  for (let i = 0; i < Math.min(LA_LINES, infos.length); i++) lineIds.push(infos[i].id);
   if (!lineIds.length) return null;
   const placements = [];
   for (const lineId of lineIds) {
     const pls = lcgPlacements(S, lineId);
-    for (let i = 0; i < Math.min(2, pls.length); i++) placements.push(pls[i]);
+    for (let i = 0; i < Math.min(LA_PL, pls.length); i++) placements.push(pls[i]);
   }
   if (!placements.length) return null;
   if (placements.length === 1) return { cells: placements[0].cells, idx: 0 };
@@ -1140,11 +1395,11 @@ function lcgLookahead(S) {
     const L = isRow ? p.rows[lineId] : p.cols[lineId - p.h];
     const base = isRow ? lineId * p.w : lineId - p.h;
     const stride = isRow ? 1 : p.w;
-    const info = lcgLineInfo(S, lineId);
+    const marg = lcgLineMarg(S, lineId);
     const cells = [];
     for (let i = 0; i < L.n; i++) {
       const idx = base + i * stride;
-      if (S.grid[idx] === U) cells.push({ v: idx + 1, unc: info.marg ? Math.abs(info.marg[i] - 0.5) : 0 });
+      if (S.grid[idx] === U) cells.push({ v: idx + 1, unc: marg ? Math.abs(marg[i] - 0.5) : 0 });
     }
     cells.sort((a, b) => a.unc - b.unc);
     for (let i = 0; i < Math.min(8, cells.length); i++) candSet.add(cells[i].v);
@@ -1188,9 +1443,10 @@ function lcgLookahead(S) {
 // LCG search. Returns true (SAT), false (UNSAT), null (budget out).
 function lcgSolve(S, conflictBudget) {
   if (!S.ok) return false;
-  let lbdSum = 0, lbdCount = 0, sinceRestart = 0;
-  const lbdQueue = [];
-  let lbdQueueSum = 0;
+  if (S.lbdQueue === undefined) { S.lbdSum = 0; S.lbdCount = 0; S.sinceRestart = 0; S.lbdQueue = []; S.lbdQueueSum = 0; }
+  let lbdSum = S.lbdSum, lbdCount = S.lbdCount, sinceRestart = S.sinceRestart;
+  const lbdQueue = S.lbdQueue;
+  let lbdQueueSum = S.lbdQueueSum;
   const handleConflict = (confl) => {
     if (S.conflicts - (S.lastImprove || 0) > 4000 && S.trailLim.length > 0) {
       S.lastImprove = S.conflicts;
@@ -1198,27 +1454,30 @@ function lcgSolve(S, conflictBudget) {
     }
     S.conflicts++;
     sinceRestart++;
+    if (RRESET && S.conflicts % RRESET === 0) { lbdQueue.length = 0; lbdQueueSum = 0; lbdSum = 0; lbdCount = 0; sinceRestart = 0; }
     work += 40;
     if (S.trailLim.length === 0) return 'unsat';
     const cl = confl.ci !== undefined ? [S.pool, S.cStart[confl.ci], S.cLen[confl.ci]] : (() => { const l = genConflict(S, confl.line); return [l, 0, l.length]; })();
     const { learnt, bt, lbd } = lcgAnalyze(S, cl);
+    S.statLen = (S.statLen || 0) + learnt.length; S.statLbd = (S.statLbd || 0) + lbd; S.statTrail = (S.statTrail || 0) + S.trail.length; S.statDepth = (S.statDepth || 0) + S.trailLim.length;
     lcgCancelUntil(S, bt);
     const ci = lcgAddClause(S, learnt, lbd);
     lcgEnqueue(S, learnt[0], ci);
-    S.varInc *= 1 / 0.95;
-    if (S.conflicts + (S.lineSolves >> 7) >= conflictBudget) return 'budget';
+    S.varInc *= 1 / DECAY;
+    if (S.conflicts + (S.lineSolves >> 7) >= conflictBudget) { S.lbdSum = lbdSum; S.lbdCount = lbdCount; S.sinceRestart = sinceRestart; S.lbdQueueSum = lbdQueueSum; return 'budget'; }
     lbdSum += lbd; lbdCount++;
     lbdQueue.push(lbd); lbdQueueSum += lbd;
-    if (lbdQueue.length > 50) lbdQueueSum -= lbdQueue.shift();
-    if ((lbdQueue.length === 50 && lbdQueueSum / 50 > (lbdSum / lbdCount) * 1.3) || sinceRestart >= 20000) {
+    if (lbdQueue.length > LBD_Q) lbdQueueSum -= lbdQueue.shift();
+    if ((lbdQueue.length === LBD_Q && lbdQueueSum / LBD_Q > (lbdSum / lbdCount) * LBD_F) || sinceRestart >= 20000) {
       lcgCancelUntil(S, 0);
       for (let v = 1; v <= S.nv; v++) if (S.targetPhase[v] !== 0) S.phase[v] = S.targetPhase[v];
       lbdQueue.length = 0; lbdQueueSum = 0; sinceRestart = 0;
       S.streak = null;
       S.restarts++;
+      S.justRestarted = true;
       S.randMode = S.forceDiversify ? 3 : S.restarts % 4;
       S.forceDiversify = false;
-      if (S.randMode > 0) {
+      if (DIVERSIFY && S.randMode > 0) {
         for (let v = 1; v <= S.nv; v++) S.activity[v] *= 0.85 + S.rng() * 0.3;
         S.heap.length = 0;
         S.heapPos.fill(-1);
@@ -1236,7 +1495,18 @@ function lcgSolve(S, conflictBudget) {
         }
       }
     }
-    if (S.conflicts % 2000 === 0) lcgReduceDB(S);
+    if (S.conflicts % REDUCE_EVERY === 0) lcgReduceDB(S);
+    if (PROBE_RESTART && S.justRestarted) {
+      S.justRestarted = false;
+      const pvars = [];
+      const sorted = [];
+      for (let v = 1; v <= S.nv; v++) if (S.val[v] === 0) sorted.push(v);
+      sorted.sort((a, b) => S.activity[b] - S.activity[a]);
+      for (let i = 0; i < Math.min(PROBE_RESTART, sorted.length); i++) pvars.push(sorted[i]);
+      const pr = lcgProbeNode(S, pvars, 20000);
+      if (pr) return handleConflict(pr);
+      if (S.trail.length > S.bestCells) { S.bestCells = S.trail.length; S.bestGrid.set(S.grid); for (let v = 1; v <= S.nv; v++) if (S.val[v] !== 0) S.targetPhase[v] = S.val[v]; }
+    }
     return 'ok';
   };
   for (;;) {
@@ -1271,9 +1541,24 @@ function lcgSolve(S, conflictBudget) {
       }
     }
     while (S.streak && S.streak.idx < S.streak.cells.length) {
+      if (STREAKCAP && S.streak.committed >= STREAKCAP) { S.streak = null; break; }
       const c = S.streak.cells[S.streak.idx++];
-      if (S.val[c.v] === 0) { v = c.v; ph = c.phase; break; }
+      if (S.val[c.v] === 0) { v = c.v; ph = c.phase; S.streak.committed = (S.streak.committed || 0) + 1; break; }
       if (S.val[c.v] !== c.phase) { S.streak = null; break; }
+    }
+    if (v === -1 && S.placeCell) {
+      const pick = lcgPickStreakLA(S);
+      if (pick && pick.conflict) {
+        const r = handleConflict(pick.conflict);
+        if (r === 'unsat') return false;
+        if (r === 'budget') return null;
+        continue;
+      }
+      if (pick) {
+        let bc = null, bconf = Infinity;
+        for (const c of pick.cells) if (S.val[c.v] === 0 && c.conf < bconf) { bconf = c.conf; bc = c; }
+        if (bc) { v = bc.v; ph = bc.phase; S.curGroup = -1; }
+      }
     }
     if (v === -1) {
       const pick = S.useStreak ? lcgPickStreakLA(S) : null;
@@ -1284,7 +1569,7 @@ function lcgSolve(S, conflictBudget) {
         continue;
       }
       S.streak = pick;
-      if (S.streak) { S.curGroup = ++S.groupCounter; const c = S.streak.cells[S.streak.idx++]; v = c.v; ph = c.phase; }
+      if (S.streak) { S.curGroup = ++S.groupCounter; S.streak.committed = 1; const c = S.streak.cells[S.streak.idx++]; v = c.v; ph = c.phase; }
     }
     if (v === -1) {
       while (S.heap.length) {
@@ -1301,6 +1586,41 @@ function lcgSolve(S, conflictBudget) {
   }
 }
 
+
+// Weighted line marginals under per-cell priors (wF[i] = P(filled) prior).
+// Fills L.marg with posterior P(filled). Uses FC/BC with per-step scaling.
+
+// Belief propagation between row/column line factors. Returns belief grid.
+
+
+// ---- Stochastic local search over complete grids ----
+// Line cost = min cell flips to satisfy the clue (edit-distance DP over the
+// line automaton). FD/BD tables give O(1) flip deltas via PF/PE per cell.
+const INF16 = 30000;
+
+
+// Flip delta of a cell within one line: (line cost after flip) - (line cost).
+function slsLineDelta(ln, pos, gv) {
+  const costF = ln.pf[pos] + (gv === F ? 0 : 1);
+  const costE = ln.pe[pos] + (gv === E ? 0 : 1);
+  return (gv === F ? costE : costF) - ln.cost;
+}
+
+function slsCellDelta(st, idx) {
+  const { w, h } = st.p;
+  const r = (idx / w) | 0, c = idx % w;
+  const gv = st.grid[idx];
+  return slsLineDelta(st.lines[r], c, gv) + slsLineDelta(st.lines[h + c], r, gv);
+}
+
+
+
+// Min-cost placement for a line under current grid (FD traceback).
+
+// Line-repair move: set a violated line to its min-cost placement.
+
+// Run SLS for at most maxFlips flips. Returns true if solved (cost 0).
+
 function createSolver(p, seed) {
   const S0 = makeSolver(p);
   for (let r = 0; r < p.h; r++) enqueue(S0, r);
@@ -1314,19 +1634,23 @@ function createSolver(p, seed) {
   const rowMarg = [], colMarg = [];
   for (let r = 0; r < p.h; r++) { const t = countLine(p.rows[r], empty, r * p.w, 1); marginals(p.rows[r], empty, r * p.w, 1, t); rowMarg.push(p.rows[r].marg.slice()); }
   for (let c = 0; c < p.w; c++) { const t = countLine(p.cols[c], empty, c, p.w); marginals(p.cols[c], empty, c, p.w, t); colMarg.push(p.cols[c].marg.slice()); }
+  const belief = null;
+  S.belief = belief;
   const vars = [];
   for (let r = 0; r < p.h; r++) for (let c = 0; c < p.w; c++) {
     const v = r * p.w + c + 1;
-    const pr = (rowMarg[r][c] + colMarg[c][r]) / 2;
+    const pr = belief ? belief[r * p.w + c] : (rowMarg[r][c] + colMarg[c][r]) / 2;
     S.phase[v] = pr >= 0.5 ? 1 : -1;
+    S.targetPhase[v] = S.phase[v];
     S.activity[v] = 1 + 2 * (1 - Math.abs(2 * pr - 1));
     vars.push(v);
   }
   vars.sort((a, b) => S.activity[b] - S.activity[a]);
   S.probeVars = vars;
   S.initActivity = S.activity.slice();
-  S.lookahead = DECISION_MODE !== 'streak';
-  S.useStreak = DECISION_MODE !== 'vsids';
+  S.lookahead = DECISION_MODE !== 'streak' && DECISION_MODE !== 'placecell';
+  S.useStreak = DECISION_MODE !== 'vsids' && DECISION_MODE !== 'placecell';
+  S.placeCell = DECISION_MODE === 'placecell';
   for (let id = 0; id < p.h + p.w; id++) { S.inDirty[id] = 1; S.dirty.push(id); }
   return { p, S0, S, vars, done: false, solved: false, probed: false };
 }
@@ -1345,7 +1669,7 @@ function runSolver(state, unitTarget) {
     if (!lcgProbe(S, vars, Math.min(300000, unitTarget * 64))) { state.done = true; return false; }
     for (const v of vars) if (S.val[v] === 0) heapInsert(S, v);
   }
-  const res = lcgSolve(S, unitTarget);
+  const res = lcgSolve(S, Math.max(0, unitTarget));
   if (res === true) {
     for (let i = 0; i < p.w * p.h; i++) S0.g[i] = S.val[i + 1] === 1 ? F : E;
     S0.unk = 0;
@@ -1429,51 +1753,59 @@ function writeOut(id, p, g) {
   writeFileSync(join(OUT, id, 'solution.txt'), rows.join('\n') + '\n');
 }
 
-const TOTAL_UNITS = 55000;
-const DECISION_MODE = 'streak'; // work units (conflicts + lineSolves/128), calibrated under the 60 s wall
+const TOTAL_UNITS = 48000;
+const DECISION_MODE = 'streak';
+const DIVERSIFY = false;
+const PROBE_RESTART = 0;
+const LBD_Q = 50;
+const LBD_F = 1.3;
+const REDUCE_EVERY = 2000;
+const TRUE_LBD = false;
+const BPBLEND = 0;
+const LA_LINES = 3;
+const LA_PL = 2;
+const SHORTREASON = 16;
+const KEEPLEN = 16;
+const DEDUPE = false;
+const STREAKCAP = 0;
+const RRESET = 7000;
+const DECAY = 0.95;
 const ids = readdirSync(IN).sort().filter((id) => existsSync(join(IN, id, 'puzzle.txt')));
 const puzs = ids.map((id) => ({ id, p: parsePuzzle(readFileSync(join(IN, id, 'puzzle.txt'), 'utf8')) }));
 for (const { id, p } of puzs) writeOut(id, p, new Int8Array(p.w * p.h)); // well-formed fallback first
-const states = puzs.map(({ id, p }) => ({ id, p, state: createSolver(p) }));
+const SEED0 = 0;
+const states = puzs.map(({ id, p }) => ({ id, p, state: createSolver(p, SEED0 ? SEED0 * 2654435761 + p.w * 131 + p.h : 0) }));
 const areaTotal = states.reduce((a, x) => a + x.p.w * x.p.h, 0);
 let unitsLeft = TOTAL_UNITS;
-// phase 1: area-proportional shares of 30% of the budget
+const spentUnits = () => states.reduce((a, x) => a + solverUnits(x.state), 0);
+const promiseFrac = (x) => (x.state.S ? x.state.S.bestCells / (x.p.w * x.p.h) : 0);
+// stage 0: probe slice for every puzzle (small/medium ones finish inside it)
 for (const x of states) {
-  const share = Math.max(300, Math.floor(TOTAL_UNITS * 0.25 * (x.p.w * x.p.h) / areaTotal));
-  runSolver(x.state, share);
-  unitsLeft -= solverUnits(x.state);
+  if (unitsLeft <= 0) break;
+  runSolver(x.state, Math.min(4000, unitsLeft));
+  unitsLeft = TOTAL_UNITS - spentUnits();
 }
-// phases 2+: distribute remaining units by promise (bestCells fraction)
-for (let phase = 0; phase < 3 && unitsLeft > 0; phase++) {
+// staged elimination: fund the most promising unsolved puzzles, drop the rest
+const stageKeep = [3, 2, 1];
+const stageSlice = [4000, 6000, Infinity];
+for (let st = 0; st < 3 && unitsLeft > 0; st++) {
   const open = states.filter((x) => !x.state.done);
   if (!open.length) break;
-  const weights = open.map((x) => {
-    const frac = x.state.S ? x.state.S.bestCells / (x.p.w * x.p.h) : 0;
-    return frac * frac * frac * frac + 0.02;
-  });
-  const wsum = weights.reduce((a, b) => a + b, 0);
-  const phaseUnits = phase === 2 ? unitsLeft : Math.floor(unitsLeft * 0.6);
-  open.forEach((x, i) => {
-    const add = Math.max(200, Math.floor(phaseUnits * weights[i] / wsum));
+  open.sort((a, b) => promiseFrac(b) - promiseFrac(a));
+  const keep = open.slice(0, Math.min(stageKeep[st], open.length));
+  for (const x of keep) {
+    if (unitsLeft <= 0) break;
+    const add = stageSlice[st] === Infinity ? unitsLeft : Math.min(stageSlice[st], unitsLeft);
     runSolver(x.state, solverUnits(x.state) + add);
-    if (x.state.solved) unitsLeft = TOTAL_UNITS - states.reduce((a, y) => a + solverUnits(y.state), 0);
-  });
-  unitsLeft = TOTAL_UNITS - states.reduce((a, x) => a + solverUnits(x.state), 0);
-}
-// final phase: seed portfolio on the most promising unsolved puzzle
-{
-  const open = states.filter((x) => !x.state.done && x.state.S);
-  if (open.length && unitsLeft > 500) {
-    open.sort((a, b) => b.state.S.bestCells / (b.p.w * b.p.h) - a.state.S.bestCells / (a.p.w * a.p.h));
-    const top = open[0];
-    const per = Math.floor(unitsLeft / 3);
-    runSolver(top.state, solverUnits(top.state) + per);
-    for (let sIdx = 1; sIdx <= 2 && !top.state.solved; sIdx++) {
-      const alt = createSolver(top.p, 0x9e3779b9 * sIdx + top.p.w * 131 + top.p.h);
-      runSolver(alt, per);
-      if (alt.solved) { top.state = alt; break; }
-      if (alt.S && alt.S.bestCells > top.state.S.bestCells) top.state = alt;
-    }
+    unitsLeft = TOTAL_UNITS - spentUnits();
   }
+}
+// leftover units keep feeding the most promising unsolved puzzle
+while (unitsLeft > 200) {
+  const open = states.filter((x) => !x.state.done);
+  if (!open.length) break;
+  open.sort((a, b) => promiseFrac(b) - promiseFrac(a));
+  runSolver(open[0].state, solverUnits(open[0].state) + unitsLeft);
+  unitsLeft = TOTAL_UNITS - spentUnits();
 }
 for (const x of states) writeOut(x.id, x.p, finalizeSolver(x.state));
