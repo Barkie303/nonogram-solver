@@ -1030,8 +1030,9 @@ function lcgPlacements(S, lineId) {
 // Lookahead streak pick: probe candidate placements, learn from failures,
 // keep the placement whose propagation assigns the most cells.
 // Returns {cells, idx} streak, {conflict} for the main loop, or null.
-function lcgPickStreakLA(S) {
+function lcgPickStreakLA(S, attempt) {
   const p = S.p;
+  attempt = attempt || 0;
   const lineIds = [];
   const infos = [];
   for (let id = 0; id < p.h + p.w; id++) {
@@ -1075,7 +1076,7 @@ function lcgPickStreakLA(S) {
     lcgCancelUntil(S, baseLevel);
     if (score > bestScore) { bestScore = score; best = cells; }
   }
-  if (!best) return lcgPickStreakLA(S);
+  if (!best) return attempt < 3 ? lcgPickStreakLA(S, attempt + 1) : null;
   return { cells: best, idx: 0 };
 }
 
@@ -1172,7 +1173,6 @@ function lcgSolve(S, conflictBudget) {
       S.restarts++;
     }
     if (S.conflicts % 2000 === 0) lcgReduceDB(S);
-    if (S.conflicts % 5000 === 0) console.error('conf', S.conflicts, 'bestCells', S.bestCells, 'lineSolves', S.lineSolves, 'trail', S.trail.length, 'avgLbd', (lbdSum / Math.max(1, lbdCount)).toFixed(1));
     return 'ok';
   };
   for (;;) {
@@ -1191,7 +1191,7 @@ function lcgSolve(S, conflictBudget) {
       for (let v = 1; v <= S.nv; v++) if (S.val[v] !== 0) S.targetPhase[v] = S.val[v];
     }
     let v = -1, ph = 0;
-    if (S.lookahead && S.bestCells < S.nv * 0.6 && false) {
+    if (S.lookahead && S.bestCells < S.nv * 0.6) {
       const la = lcgLookahead(S);
       if (la && la.conflict) {
         const r = handleConflict(la.conflict);
@@ -1339,7 +1339,7 @@ function writeOut(id, p, g) {
   writeFileSync(join(OUT, id, 'solution.txt'), rows.join('\n') + '\n');
 }
 
-const TOTAL_CONFLICTS = 100000; // calibrated to stay well under the 60 s wall
+const TOTAL_CONFLICTS = 4000; // calibrated to stay well under the 60 s wall
 const ids = readdirSync(IN).sort().filter((id) => existsSync(join(IN, id, 'puzzle.txt')));
 const puzs = ids.map((id) => ({ id, p: parsePuzzle(readFileSync(join(IN, id, 'puzzle.txt'), 'utf8')) }));
 for (const { id, p } of puzs) writeOut(id, p, new Int8Array(p.w * p.h)); // well-formed fallback first
