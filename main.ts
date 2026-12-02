@@ -387,7 +387,7 @@ function makeLCG(p) {
     ok: true, bestCells: 0, bestGrid: new Int8Array(nv),
     streak: null, lineCache: new Array(p.h + p.w).fill(null),
     solveCache: Array.from({ length: p.h + p.w }, () => []),
-    rng: mulberry32(1234567), restarts: 0, probeVars: [], lastProbeTrail: 0, coreCache: {}, levelGroup: [], groupCounter: 0, curGroup: -1,
+    rng: mulberry32(1234567), restarts: 0, randMode: 0, gacCap: 0, probeVars: [], lastProbeTrail: 0, coreCache: {}, levelGroup: [], groupCounter: 0, curGroup: -1,
   };
 }
 
@@ -496,6 +496,7 @@ function lcgBCP(S) {
 function lcgGAC(S) {
   const p = S.p;
   while (S.dirty.length) {
+    if (S.gacCap && S.lineSolves >= S.gacCap) return -2;
     const id = S.dirty.pop();
     S.inDirty[id] = 0;
     const isRow = id < p.h;
@@ -538,6 +539,7 @@ function lcgPropagate(S) {
     if (ci >= 0) return { ci };
     const gl = lcgGAC(S);
     if (gl >= 0) return { line: gl };
+    if (gl === -2) return { capped: true };
     if (S.qhead >= S.trail.length && !S.dirty.length) return null;
   }
 }
@@ -1137,10 +1139,11 @@ function lcgLookahead(S) {
     }
     if (failed) continue;
     const score = (aF + 1) * (aE + 1);
-    if (score > bestScore) { bestScore = score; best = { v, ph: aF >= aE ? 1 : -1 }; }
+    if (score > bestScore) { bestScore = score; best = { v, ph: aF >= aE ? 1 : -1 }; if (S.randMode === 2 && S.rng() < 0.15) best.ph = -best.ph; }
   }
   return best;
 }
+
 
 // LCG search. Returns true (SAT), false (UNSAT), null (budget out).
 function lcgSolve(S, conflictBudget) {
@@ -1171,8 +1174,17 @@ function lcgSolve(S, conflictBudget) {
       lbdQueue.length = 0; lbdQueueSum = 0; sinceRestart = 0;
       S.streak = null;
       S.restarts++;
+      S.randMode = S.restarts % 3;
+      if (S.randMode > 0) {
+        for (let v = 1; v <= S.nv; v++) S.activity[v] *= 0.85 + S.rng() * 0.3;
+        S.heap.length = 0;
+        S.heapPos.fill(-1);
+        for (let v = 1; v <= S.nv; v++) if (S.val[v] === 0) heapInsert(S, v);
+        for (let v = 1; v <= S.nv; v++) if (S.rng() < 0.1) S.phase[v] = -S.phase[v];
+      }
     }
     if (S.conflicts % 2000 === 0) lcgReduceDB(S);
+    if (S.conflicts % 5000 === 0) console.error('conf', S.conflicts, 'bestCells', S.bestCells, 'lineSolves', S.lineSolves, 'trail', S.trail.length, 'avgLbd', (lbdSum / Math.max(1, lbdCount)).toFixed(1));
     return 'ok';
   };
   for (;;) {
@@ -1339,7 +1351,7 @@ function writeOut(id, p, g) {
   writeFileSync(join(OUT, id, 'solution.txt'), rows.join('\n') + '\n');
 }
 
-const TOTAL_CONFLICTS = 30000; // calibrated to stay well under the 60 s wall
+const TOTAL_CONFLICTS = 1000000; // calibrated to stay well under the 60 s wall
 const ids = readdirSync(IN).sort().filter((id) => existsSync(join(IN, id, 'puzzle.txt')));
 const puzs = ids.map((id) => ({ id, p: parsePuzzle(readFileSync(join(IN, id, 'puzzle.txt'), 'utf8')) }));
 for (const { id, p } of puzs) writeOut(id, p, new Int8Array(p.w * p.h)); // well-formed fallback first
