@@ -1161,7 +1161,7 @@ function lcgSolve(S, conflictBudget) {
     const ci = lcgAddClause(S, learnt, lbd);
     lcgEnqueue(S, learnt[0], ci);
     S.varInc *= 1 / 0.95;
-    if (S.conflicts >= conflictBudget) return 'budget';
+    if (S.conflicts + (S.lineSolves >> 7) >= conflictBudget) return 'budget';
     lbdSum += lbd; lbdCount++;
     lbdQueue.push(lbd); lbdQueueSum += lbd;
     if (lbdQueue.length > 50) lbdQueueSum -= lbdQueue.shift();
@@ -1264,7 +1264,7 @@ function solvePuzzleLCG(p, conflictBudget) {
   S.lookahead = true;
   for (let id = 0; id < p.h + p.w; id++) { S.inDirty[id] = 1; S.dirty.push(id); }
   if (lcgPropagate(S)) return { S: S0, conflicts: 0 };
-  if (!lcgProbe(S, vars, 300000)) return { S: S0, conflicts: 0 };
+  if (!lcgProbe(S, vars, Math.min(300000, conflictBudget * 64))) return { S: S0, conflicts: 0 };
   for (const v of vars) if (S.val[v] === 0) heapInsert(S, v);
   const res = lcgSolve(S, conflictBudget);
   if (res === true) {
@@ -1272,12 +1272,12 @@ function solvePuzzleLCG(p, conflictBudget) {
     S0.unk = 0;
     S0.best.unk = 0;
     S0.best.grid.set(S0.g);
-    return { S: S0, conflicts: S.conflicts };
+    return { S: S0, conflicts: S.conflicts + (S.lineSolves >> 7) };
   }
   const bg = S.bestCells > p.w * p.h - S0.best.unk ? S.bestGrid : S0.best.grid;
   loadGrid(S0, bg);
   if (propagate(S0)) greedy(S0, work + p.w * p.h * 300);
-  return { S: S0, conflicts: S.conflicts };
+  return { S: S0, conflicts: S.conflicts + (S.lineSolves >> 7) };
 }
 
 function greedy(S, budgetEnd) {
@@ -1339,7 +1339,7 @@ function writeOut(id, p, g) {
   writeFileSync(join(OUT, id, 'solution.txt'), rows.join('\n') + '\n');
 }
 
-const TOTAL_CONFLICTS = 4000; // calibrated to stay well under the 60 s wall
+const TOTAL_CONFLICTS = 30000; // calibrated to stay well under the 60 s wall
 const ids = readdirSync(IN).sort().filter((id) => existsSync(join(IN, id, 'puzzle.txt')));
 const puzs = ids.map((id) => ({ id, p: parsePuzzle(readFileSync(join(IN, id, 'puzzle.txt'), 'utf8')) }));
 for (const { id, p } of puzs) writeOut(id, p, new Int8Array(p.w * p.h)); // well-formed fallback first
