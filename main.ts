@@ -1,8 +1,11 @@
 // Nonogram solver for random dense puzzles, where line solving alone deduces
-// almost nothing. Core: trail-based DFS with exact line-DP propagation,
-// conflict-weighted line selection by placement count, placement branching
-// ordered by perpendicular marginals, probing, and Luby restarts. Budgets
-// count work units, never the wall clock, so two runs agree byte for byte.
+// almost nothing. Core: lazy clause generation — exact GAC line propagation
+// (bitset automaton DP) interleaved with CDCL over cell variables. GAC
+// deductions and conflicts are explained by greedy-irreducible line cores;
+// branching commits whole line placements chosen by probe propagation, with
+// placement-group LBD restarts, stall-triggered diversification, and target
+// rephasing. Budgets count work units, never the wall clock, so two runs
+// agree byte for byte.
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -382,7 +385,7 @@ function makeLCG(p) {
     pool: new Int32Array(1 << 18), poolLen: 0,
     cStart: [], cLen: [], cLbd: [], cLearnt: [], cDeleted: [],
     watches, binWatches,
-    conflicts: 0, propagations: 0, lineSolves: 0, varInc: 1, tProp: 0, tAnalyze: 0, tPick: 0, tProbe: 0, cacheHit: 0, cacheMiss: 0, coreHit: 0, coreMiss: 0,
+    conflicts: 0, propagations: 0, lineSolves: 0, varInc: 1, cacheHit: 0, cacheMiss: 0, coreHit: 0, coreMiss: 0,
     heap: [], heapPos: new Int32Array(nv + 1).fill(-1),
     ok: true, bestCells: 0, bestGrid: new Int8Array(nv),
     streak: null, lineCache: new Array(p.h + p.w).fill(null),
@@ -863,7 +866,7 @@ function lcgReduceDB(S) {
     if (!S.cDeleted[ci] && S.cLen[ci] > 2 && S.cLbd[ci] > 2 && !locked.has(ci)) learnt.push(ci);
   }
   learnt.sort((a, b) => S.cLbd[b] - S.cLbd[a]);
-  const del = (learnt.length * 0.6) | 0;
+  const del = learnt.length >> 1;
   for (let i = 0; i < del; i++) S.cDeleted[learnt[i]] = 1;
 }
 
@@ -1198,9 +1201,7 @@ function lcgSolve(S, conflictBudget) {
     work += 40;
     if (S.trailLim.length === 0) return 'unsat';
     const cl = confl.ci !== undefined ? [S.pool, S.cStart[confl.ci], S.cLen[confl.ci]] : (() => { const l = genConflict(S, confl.line); return [l, 0, l.length]; })();
-    const ta0 = performance.now();
     const { learnt, bt, lbd } = lcgAnalyze(S, cl);
-    S.tAnalyze += performance.now() - ta0;
     lcgCancelUntil(S, bt);
     const ci = lcgAddClause(S, learnt, lbd);
     lcgEnqueue(S, learnt[0], ci);
@@ -1235,14 +1236,11 @@ function lcgSolve(S, conflictBudget) {
         }
       }
     }
-    if (S.conflicts % 1000 === 0) lcgReduceDB(S);
-    if (S.conflicts % 5000 === 0) console.error('conf', S.conflicts, 'bestCells', S.bestCells, 'lineSolves', S.lineSolves, 'avgLbd', (lbdSum / Math.max(1, lbdCount)).toFixed(1), 'tProp', S.tProp.toFixed(0), 'tAnalyze', S.tAnalyze.toFixed(0), 'tPick', S.tPick.toFixed(0), 'cache', S.cacheHit + '/' + S.cacheMiss, 'core', S.coreHit + '/' + S.coreMiss);
+    if (S.conflicts % 2000 === 0) lcgReduceDB(S);
     return 'ok';
   };
   for (;;) {
-    const tp0 = performance.now();
     const confl = lcgPropagate(S);
-    S.tProp += performance.now() - tp0;
     if (confl) {
       const r = handleConflict(confl);
       if (r === 'unsat') return false;
@@ -1278,9 +1276,7 @@ function lcgSolve(S, conflictBudget) {
       if (S.val[c.v] !== c.phase) { S.streak = null; break; }
     }
     if (v === -1) {
-      const tk0 = performance.now();
       const pick = S.useStreak ? lcgPickStreakLA(S) : null;
-      S.tPick += performance.now() - tk0;
       if (pick && pick.conflict) {
         const r = handleConflict(pick.conflict);
         if (r === 'unsat') return false;
@@ -1433,7 +1429,7 @@ function writeOut(id, p, g) {
   writeFileSync(join(OUT, id, 'solution.txt'), rows.join('\n') + '\n');
 }
 
-const TOTAL_UNITS = 1000000;
+const TOTAL_UNITS = 55000;
 const DECISION_MODE = 'streak'; // work units (conflicts + lineSolves/128), calibrated under the 60 s wall
 const ids = readdirSync(IN).sort().filter((id) => existsSync(join(IN, id, 'puzzle.txt')));
 const puzs = ids.map((id) => ({ id, p: parsePuzzle(readFileSync(join(IN, id, 'puzzle.txt'), 'utf8')) }));
@@ -1443,7 +1439,7 @@ const areaTotal = states.reduce((a, x) => a + x.p.w * x.p.h, 0);
 let unitsLeft = TOTAL_UNITS;
 // phase 1: area-proportional shares of 30% of the budget
 for (const x of states) {
-  const share = Math.max(300, Math.floor(TOTAL_UNITS * 0.3 * (x.p.w * x.p.h) / areaTotal));
+  const share = Math.max(300, Math.floor(TOTAL_UNITS * 0.25 * (x.p.w * x.p.h) / areaTotal));
   runSolver(x.state, share);
   unitsLeft -= solverUnits(x.state);
 }
